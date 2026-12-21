@@ -1,8 +1,8 @@
+pub mod dependency;
+pub mod installed;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-
-pub mod dependency;
 
 pub fn host_architecture() -> &'static str {
     std::env::consts::ARCH
