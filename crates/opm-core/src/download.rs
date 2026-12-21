@@ -1,3 +1,4 @@
+use reqwest::Url;
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -33,18 +34,52 @@ pub fn download_file_with_stage<F, S>(
     url: &str,
     destination: impl AsRef<Path>,
     expected_sha256: &str,
+    progress: F,
+    stage: S,
+) -> Result<DownloadReceipt, String>
+where
+    F: FnMut(u64, Option<u64>),
+    S: FnMut(DownloadStage),
+{
+    let client = Client::builder()
+        .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    download_file_with_client(
+        &client,
+        url,
+        destination,
+        expected_sha256,
+        |_| Ok(()),
+        progress,
+        stage,
+    )
+}
+
+pub(crate) fn download_file_with_client<F, S, V>(
+    client: &Client,
+    url: &str,
+    destination: impl AsRef<Path>,
+    expected_sha256: &str,
+    validate_url: V,
     mut progress: F,
     mut stage: S,
 ) -> Result<DownloadReceipt, String>
 where
     F: FnMut(u64, Option<u64>),
     S: FnMut(DownloadStage),
+    V: Fn(&Url) -> Result<(), String>,
 {
     let destination = destination.as_ref();
 
     if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Invalid SHA-256 checksum".into());
     }
+
+    let parsed_url = Url::parse(url).map_err(|e| format!("Invalid download URL: {e}"))?;
+    validate_url(&parsed_url)?;
 
     if destination.exists() {
         return Err(format!(
@@ -64,16 +99,14 @@ where
     let temporary = parent.join(format!(".{filename}.{}.part", std::process::id()));
 
     let result = (|| {
-        let client = Client::builder()
-            .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(300))
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        let mut response = client
-            .get(url)
+        let response = client
+            .get(parsed_url)
             .send()
-            .map_err(|e| format!("Download request failed: {e}"))?
+            .map_err(|e| format!("Download request failed: {e}"))?;
+
+        validate_url(response.url())?;
+
+        let mut response = response
             .error_for_status()
             .map_err(|e| format!("Download HTTP error: {e}"))?;
 
@@ -185,5 +218,306 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep me");
 
         fs::remove_file(path).unwrap();
+    }
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("opm-dl-{label}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn spawn_http_server(responses: Vec<String>) -> String {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            for raw_response in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(raw_response.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    fn ok_response(body: &str, declared_length: Option<usize>) -> String {
+        let len = declared_length.unwrap_or(body.len());
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn client_download_verifies_checksum_reports_progress_and_finalizes() {
+        let payload = "opm-verified-release-payload";
+        let expected_hash = sha256_hex(payload.as_bytes());
+        let base = spawn_http_server(vec![ok_response(payload, None)]);
+
+        let dir = test_temp_dir("ok");
+        let dest = dir.join("opm.tar.gz");
+        let part = dir.join(format!(".opm.tar.gz.{}.part", std::process::id()));
+
+        let client = Client::builder().build().unwrap();
+        let mut progress_events = Vec::new();
+        let mut stages = Vec::new();
+
+        let receipt = download_file_with_client(
+            &client,
+            &format!("{base}/opm.tar.gz"),
+            &dest,
+            &expected_hash,
+            |_| Ok(()),
+            |current, total| progress_events.push((current, total)),
+            |stage| stages.push(stage),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), payload.as_bytes());
+        assert_eq!(receipt.size, payload.len() as u64);
+        assert_eq!(receipt.sha256, expected_hash);
+        assert!(!part.exists());
+        assert_eq!(
+            progress_events.first(),
+            Some(&(0, Some(payload.len() as u64)))
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(payload.len() as u64, Some(payload.len() as u64)))
+        );
+        assert_eq!(stages, vec![DownloadStage::Verifying]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_download_rejects_bad_checksum_and_cleans_temp_file() {
+        let payload = "corrupted-payload";
+        let wrong_hash = "0".repeat(64);
+        let base = spawn_http_server(vec![ok_response(payload, None)]);
+
+        let dir = test_temp_dir("bad-sha");
+        let dest = dir.join("opm.tar.gz");
+        let part = dir.join(format!(".opm.tar.gz.{}.part", std::process::id()));
+
+        let client = Client::builder().build().unwrap();
+        let err = download_file_with_client(
+            &client,
+            &format!("{base}/opm.tar.gz"),
+            &dest,
+            &wrong_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("SHA-256 mismatch"));
+        assert!(!dest.exists());
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_download_rejects_content_length_mismatch_and_cleans_temp_file() {
+        let payload = "short";
+        let expected_hash = sha256_hex(payload.as_bytes());
+        // Declare a larger Content-Length than the server actually sends.
+        let base = spawn_http_server(vec![ok_response(payload, Some(payload.len() + 100))]);
+
+        let dir = test_temp_dir("len-mismatch");
+        let dest = dir.join("opm.tar.gz");
+        let part = dir.join(format!(".opm.tar.gz.{}.part", std::process::id()));
+
+        let client = Client::builder().build().unwrap();
+        let err = download_file_with_client(
+            &client,
+            &format!("{base}/opm.tar.gz"),
+            &dest,
+            &expected_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(
+            err.contains("size mismatch") || err.contains("interrupted"),
+            "Unexpected error: {err}"
+        );
+        assert!(!dest.exists());
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_download_enforces_redirect_policy_and_final_url_validation() {
+        let payload = "redirected-payload";
+        let expected_hash = sha256_hex(payload.as_bytes());
+
+        // 1. Trusted local redirect succeeds.
+        let target_base = spawn_http_server(vec![ok_response(payload, None)]);
+        let redirect_base = spawn_http_server(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_base}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+
+        let dir = test_temp_dir("redirect");
+        let dest = dir.join("ok.tar.gz");
+        let allowed_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().host_str() == Some("127.0.0.1") {
+                    attempt.follow()
+                } else {
+                    attempt.error("untrusted redirect")
+                }
+            }))
+            .build()
+            .unwrap();
+
+        let receipt = download_file_with_client(
+            &allowed_client,
+            &format!("{redirect_base}/start"),
+            &dest,
+            &expected_hash,
+            |url| {
+                if url.host_str() == Some("127.0.0.1") {
+                    Ok(())
+                } else {
+                    Err("untrusted host".into())
+                }
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(receipt.sha256, expected_hash);
+
+        // 2. Final URL validation rejects disallowed final destination and cleans up temp file.
+        let dest2 = dir.join("blocked-final.tar.gz");
+        let part2 = dir.join(format!(".blocked-final.tar.gz.{}.part", std::process::id()));
+        let base2 = spawn_http_server(vec![ok_response(payload, None)]);
+        let redirect_base2 = spawn_http_server(vec![format!(
+            "HTTP/1.1 302 Found\r\nLocation: {base2}/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )]);
+
+        let err = download_file_with_client(
+            &allowed_client,
+            &format!("{redirect_base2}/start"),
+            &dest2,
+            &expected_hash,
+            |url| {
+                if url.path() == "/forbidden" {
+                    Err("final url rejected".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("final url rejected"));
+        assert!(!dest2.exists());
+        assert!(!part2.exists());
+
+        // 3. Redirect policy blocks untrusted redirect before contacting target.
+        let dest3 = dir.join("blocked-redir.tar.gz");
+        let part3 = dir.join(format!(".blocked-redir.tar.gz.{}.part", std::process::id()));
+        let redirect_base3 = spawn_http_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: https://attacker.example/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        ]);
+
+        let err = download_file_with_client(
+            &allowed_client,
+            &format!("{redirect_base3}/start"),
+            &dest3,
+            &expected_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        // reqwest wraps custom redirect-policy errors, so the inner message
+        // is not stable. unwrap_err() confirms rejection; the checks below
+        // verify that no destination or temporary file was created.
+        let _ = err;
+        assert!(!dest3.exists());
+        assert!(!part3.exists());
+
+        // 4. More than 5 redirects rejected.
+        let loop_base = spawn_http_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /hop1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nLocation: /hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nLocation: /hop4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nLocation: /hop5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nLocation: /hop6\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let capped_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("Too many redirects (limit 5)")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .unwrap();
+        let dest4 = dir.join("too-many-hops.tar.gz");
+        // reqwest wraps redirect-policy errors; verify rejection through
+        // unwrap_err() and confirm no destination file was created.
+        let _err = download_file_with_client(
+            &capped_client,
+            &format!("{loop_base}/start"),
+            &dest4,
+            &expected_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(!dest4.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_download_refuses_to_overwrite_existing_destination() {
+        let dir = test_temp_dir("existing-client");
+        let dest = dir.join("opm.tar.gz");
+        fs::write(&dest, b"keep-me").unwrap();
+
+        let client = Client::builder().build().unwrap();
+        let err = download_file_with_client(
+            &client,
+            "https://example.com/opm.tar.gz",
+            &dest,
+            &"a".repeat(64),
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("already exists"));
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(dir);
     }
 }

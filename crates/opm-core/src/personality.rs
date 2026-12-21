@@ -17,6 +17,11 @@ pub enum Event {
     DependencyRemoved,
     DeprecatedDependencyRemoved,
     UpgradeSucceeded,
+    SelfUpdateCheck,
+    SelfUpdateUpToDate,
+    SelfUpdateDeclined,
+    SelfUpdateRollback,
+    SelfUpdateMissingNotes,
 }
 
 const UPDATE_STARTED: &[&str] = &[
@@ -124,6 +129,38 @@ const UPGRADE_SUCCEEDED: &[&str] = &[
     "That was a good decision.",
 ];
 
+const SELF_UPDATE_CHECK: &[&str] = &[
+    "Checking upstream for a fresher build.",
+    "Asking GitHub if I have a newer version.",
+    "Scanning release notes and checksums.",
+    "Let's see what's waiting upstream.",
+];
+
+const SELF_UPDATE_UP_TO_DATE: &[&str] = &[
+    "Already on the latest build. Looking sharp.",
+    "Nothing newer upstream. Running clean.",
+    "All caught up. No update needed.",
+    "Fresh as can be. You're already up to date.",
+];
+
+const SELF_UPDATE_DECLINED: &[&str] = &[
+    "Fair enough. Nothing was touched.",
+    "Update skipped. Staying right where we are.",
+    "Got it. Your installation is completely unchanged.",
+    "No changes made. Run it again whenever you're ready.",
+];
+
+const SELF_UPDATE_ROLLBACK: &[&str] = &[
+    "Something went sideways. Restoring the previous binary.",
+    "Verification failed. Rolling back cleanly.",
+    "Not trusting that replacement. Reverting to safety.",
+];
+
+const SELF_UPDATE_MISSING_NOTES: &[&str] = &[
+    "No changelog attached, so inspect carefully before continuing.",
+    "Release notes are missing. Your call whether to proceed.",
+];
+
 fn random_index(len: usize) -> usize {
     if len <= 1 {
         return 0;
@@ -161,6 +198,11 @@ pub fn line(event: Event) -> &'static str {
         Event::DependencyRemoved => DEPENDENCY_REMOVED,
         Event::DeprecatedDependencyRemoved => DEPRECATED_REMOVED,
         Event::UpgradeSucceeded => UPGRADE_SUCCEEDED,
+        Event::SelfUpdateCheck => SELF_UPDATE_CHECK,
+        Event::SelfUpdateUpToDate => SELF_UPDATE_UP_TO_DATE,
+        Event::SelfUpdateDeclined => SELF_UPDATE_DECLINED,
+        Event::SelfUpdateRollback => SELF_UPDATE_ROLLBACK,
+        Event::SelfUpdateMissingNotes => SELF_UPDATE_MISSING_NOTES,
     };
 
     messages[random_index(messages.len())]
@@ -186,6 +228,11 @@ mod tests {
             Event::DependencyRemoved,
             Event::DeprecatedDependencyRemoved,
             Event::UpgradeSucceeded,
+            Event::SelfUpdateCheck,
+            Event::SelfUpdateUpToDate,
+            Event::SelfUpdateDeclined,
+            Event::SelfUpdateRollback,
+            Event::SelfUpdateMissingNotes,
         ];
 
         for event in events {

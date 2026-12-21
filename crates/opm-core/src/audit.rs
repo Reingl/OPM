@@ -1,5 +1,23 @@
 use semver::Version;
 
+/// Metadata for a downloadable release asset from an upstream provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamReleaseAsset {
+    pub name: String,
+    pub size: u64,
+    pub download_url: String,
+    pub content_type: Option<String>,
+    /// Optional digest reported by the provider (e.g. `sha256:<hex>`).
+    pub digest: Option<String>,
+}
+
+/// Information about a release together with its downloadable assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedRelease {
+    pub release: UpstreamRelease,
+    pub assets: Vec<UpstreamReleaseAsset>,
+}
+
 /// Information about a release obtained from an upstream provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRelease {
@@ -26,6 +44,9 @@ pub struct ReleaseChanges {
     pub fixes: Vec<String>,
     pub improvements: Vec<String>,
     pub breaking_changes: Vec<String>,
+    pub security: Vec<String>,
+    pub deprecated: Vec<String>,
+    pub removed: Vec<String>,
     pub other: Vec<String>,
 }
 
@@ -111,6 +132,9 @@ pub fn parse_release_notes(content: &str) -> ReleaseChanges {
         Fixes,
         Improvements,
         Breaking,
+        Security,
+        Deprecated,
+        Removed,
         Other,
     }
 
@@ -125,6 +149,15 @@ pub fn parse_release_notes(content: &str) -> ReleaseChanges {
 
         if heading.contains("breaking") || heading.contains("migration") {
             Section::Breaking
+        } else if heading.contains("security")
+            || heading.contains("vulnerabilit")
+            || heading.contains("cve")
+        {
+            Section::Security
+        } else if heading.contains("deprecat") {
+            Section::Deprecated
+        } else if heading.contains("removed") || heading.contains("removal") {
+            Section::Removed
         } else if heading.contains("feature")
             || heading.contains("what's new")
             || heading.contains("what is new")
@@ -132,8 +165,7 @@ pub fn parse_release_notes(content: &str) -> ReleaseChanges {
             || heading == "additions"
         {
             Section::Features
-        } else if heading.contains("fix") || heading.contains("bug") || heading.contains("security")
-        {
+        } else if heading.contains("fix") || heading.contains("bug") {
             Section::Fixes
         } else if heading.contains("improv")
             || heading.contains("performance")
@@ -178,6 +210,9 @@ pub fn parse_release_notes(content: &str) -> ReleaseChanges {
             Section::Fixes => changes.fixes.push(item.to_string()),
             Section::Improvements => changes.improvements.push(item.to_string()),
             Section::Breaking => changes.breaking_changes.push(item.to_string()),
+            Section::Security => changes.security.push(item.to_string()),
+            Section::Deprecated => changes.deprecated.push(item.to_string()),
+            Section::Removed => changes.removed.push(item.to_string()),
             Section::Other => changes.other.push(item.to_string()),
         }
     }
@@ -254,6 +289,15 @@ mod tests {
 
 ## Breaking Changes
 - Removed an old setting
+
+## Security Fixes
+- Patched path traversal check
+
+## Deprecated
+- Legacy config alias
+
+## Removed
+- Old v0 receipt loader
 "#;
 
         let changes = parse_release_notes(notes);
@@ -262,6 +306,9 @@ mod tests {
         assert_eq!(changes.fixes, vec!["Fixed startup crash"]);
         assert_eq!(changes.improvements, vec!["Reduced memory usage"]);
         assert_eq!(changes.breaking_changes, vec!["Removed an old setting"]);
+        assert_eq!(changes.security, vec!["Patched path traversal check"]);
+        assert_eq!(changes.deprecated, vec!["Legacy config alias"]);
+        assert_eq!(changes.removed, vec!["Old v0 receipt loader"]);
     }
 
     #[test]
