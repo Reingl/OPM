@@ -1,0 +1,12 @@
+/target/
+**/target/
+
+.env
+.env.*
+!.env.example
+
+*.tmp
+*.bak
+
+.DS_Store
+Thumbs.db
