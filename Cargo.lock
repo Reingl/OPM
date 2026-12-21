@@ -156,7 +156,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "opm-config",
  "opm-core",
+]
+
+[[package]]
+name = "opm-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
 ]
 
 [[package]]

@@ -1,0 +1,47 @@
+format_version = 1
+
+[interface]
+personality = "auto"
+auto_detect = true
+default_mode = "helper"
+learning_mode = true
+
+[commands]
+install = "deploy"
+remove = "purge"
+search = "scout"
+update = "sync"
+
+[shortcuts]
+s = "sync"
+f = "fetch"
+d = "deploy"
+u = "upgrade"
+v = "verify"
+b = "build"
+
+[github]
+enabled = true
+prefer_releases = true
+source_fallback = true
+
+[security]
+hash_algorithm = "sha256"
+verify_checksums = true
+verify_signatures = true
+strict_platform_check = true
+
+[build]
+default_system = "auto"
+parallel = true
+prefer_prebuilt = true
+allow_cross_compilation = false
+
+[helper]
+explain_commands = true
+confirm_destructive_actions = true
+show_compatibility_details = true
+
+[tui]
+enabled = true
+mouse_support = true

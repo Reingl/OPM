@@ -1,7 +1,10 @@
+format_version = 1
+
 [package]
 name = "hello"
 version = "1.0.0"
 description = "First application built for OPM"
+license = "MIT"
 
 [platform]
 architecture = ["aarch64", "x86_64"]

@@ -2,8 +2,8 @@
 name = "opm"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "opm"
@@ -11,5 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 opm-core = { path = "../opm-core" }
+opm-config = { path = "../opm-config" }
 anyhow.workspace = true
 clap.workspace = true
