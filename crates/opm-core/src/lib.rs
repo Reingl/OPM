@@ -127,7 +127,7 @@ impl PackageManifest {
             }
         }
 
-        for (name, requirement) in &self.dependencies {
+        for (name, requirement) in self.dependencies.iter() {
             validate_package_name(name)?;
 
             VersionReq::parse(requirement)

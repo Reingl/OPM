@@ -1,4 +1,4 @@
-use crate::{DependencyInfo, PackageManifest};
+use crate::PackageManifest;
 use semver::{Version, VersionReq};
 use std::collections::{BTreeMap, BTreeSet};
 
