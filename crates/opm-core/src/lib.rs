@@ -1,5 +1,15 @@
+pub mod download_history;
+pub mod paths;
+use crate::lifecycle::LifecycleInfo;
+pub mod audit;
+pub mod changelog;
 pub mod dependency;
+pub mod download;
 pub mod installed;
+pub mod lifecycle;
+pub mod personality;
+pub mod providers;
+pub mod receipts;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -24,6 +34,8 @@ pub struct PackageManifest {
     pub dependencies: DependencyInfo,
 
     pub publisher: Option<PublisherInfo>,
+    #[serde(default)]
+    pub lifecycle: LifecycleInfo,
 }
 
 #[derive(Debug, Default, Deserialize)]

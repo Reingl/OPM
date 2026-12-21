@@ -1,0 +1,7 @@
+format_version = 1
+
+[package]
+name = "hello"
+version = "1.1.0"
+description = "Example package"
+license = "MIT"

@@ -1,0 +1,14 @@
+format_version = 1
+package = "hello"
+version = "1.1.0"
+summary = "First publication test."
+
+[changes]
+features = ["Added configuration support."]
+fixes = []
+improvements = []
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []
