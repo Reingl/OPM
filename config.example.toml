@@ -45,3 +45,22 @@ show_compatibility_details = true
 [tui]
 enabled = true
 mouse_support = true
+
+[sys]
+# "auto", "pkg" (Termux), "apt", "pacman", "dnf", "apk", or a custom backend name
+backend = "auto"
+# "auto", "sudo", "doas", or "none"
+privilege_helper = "auto"
+
+# Example custom backend (arguments are passed directly without a shell):
+# [sys.custom_backends.my-pm]
+# executable = "my-pm"
+# needs_privileges = true
+# search = ["search", "{package}"]
+# info = ["info", "{package}"]
+# install = ["install", "{package}"]
+# remove = ["remove", "{package}"]
+# update = ["update"]
+# upgrade = ["upgrade"]
+# list = ["list"]
+# clean = ["clean"]

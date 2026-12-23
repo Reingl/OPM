@@ -97,6 +97,7 @@ where
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 
     let temporary = parent.join(format!(".{filename}.{}.part", std::process::id()));
+    let mut created_temp = false;
 
     let result = (|| {
         let response = client
@@ -112,11 +113,16 @@ where
 
         let total = response.content_length();
 
+        if total == Some(0) {
+            return Err("Downloaded file is empty (Content-Length: 0)".into());
+        }
+
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)
             .map_err(|e| format!("Cannot create temporary download: {e}"))?;
+        created_temp = true;
 
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
@@ -149,6 +155,10 @@ where
 
         drop(output);
 
+        if downloaded == 0 {
+            return Err("Downloaded file is empty".into());
+        }
+
         // Transfer is complete. Integrity verification starts here.
         stage(DownloadStage::Verifying);
 
@@ -178,7 +188,7 @@ where
         })
     })();
 
-    if result.is_err() {
+    if result.is_err() && created_temp {
         let _ = fs::remove_file(&temporary);
     }
 
@@ -518,6 +528,73 @@ mod tests {
 
         assert!(err.contains("already exists"));
         assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_download_rejects_empty_body_and_preserves_preexisting_part() {
+        let empty_hash = sha256_hex(b"");
+        let base = spawn_http_server(vec![ok_response("", Some(0))]);
+
+        let dir = test_temp_dir("empty");
+        let dest = dir.join("empty.tar.gz");
+        let part = dir.join(format!(".empty.tar.gz.{}.part", std::process::id()));
+        let client = Client::builder().build().unwrap();
+
+        let err = download_file_with_client(
+            &client,
+            &format!("{base}/empty.tar.gz"),
+            &dest,
+            &empty_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("empty"));
+        assert!(!dest.exists());
+        assert!(!part.exists());
+
+        // Pre-existing .part file must NOT be deleted if create_new fails.
+        let payload = "valid-bytes";
+        let valid_hash = sha256_hex(payload.as_bytes());
+        let base2 = spawn_http_server(vec![ok_response(payload, None)]);
+        let dest2 = dir.join("busy.tar.gz");
+        let part2 = dir.join(format!(".busy.tar.gz.{}.part", std::process::id()));
+        fs::write(&part2, b"keep-existing-part").unwrap();
+
+        let err2 = download_file_with_client(
+            &client,
+            &format!("{base2}/busy.tar.gz"),
+            &dest2,
+            &valid_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err2.contains("Cannot create temporary download"));
+        assert_eq!(fs::read(&part2).unwrap(), b"keep-existing-part");
+        assert!(!dest2.exists());
+
+        // Unexpected HTML content fails SHA-256 verification and cleans temp file.
+        let html_base = spawn_http_server(vec![ok_response("<html>error</html>", None)]);
+        let dest3 = dir.join("html.tar.gz");
+        let part3 = dir.join(format!(".html.tar.gz.{}.part", std::process::id()));
+        let err3 = download_file_with_client(
+            &client,
+            &format!("{html_base}/html.tar.gz"),
+            &dest3,
+            &valid_hash,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err3.contains("SHA-256 mismatch"));
+        assert!(!dest3.exists());
+        assert!(!part3.exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

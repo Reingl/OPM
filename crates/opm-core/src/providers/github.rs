@@ -1,8 +1,13 @@
 use crate::audit::{DetailedRelease, UpstreamRelease, UpstreamReleaseAsset};
 use crate::download::{DownloadReceipt, DownloadStage};
+use crate::repo_analysis::{
+    GitHubRepoSpec, InspectionData, RepoFileEntry, RepositoryInspector, RepositoryMetadata,
+    RepositorySnapshot, SecurityAdvisory,
+};
 use reqwest::Url;
 use reqwest::blocking::{Body, Client};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -166,6 +171,7 @@ struct CreatedRelease {
 pub struct GitHubReleaseProvider {
     client: Client,
     metadata_client: Client,
+    api_base: String,
 }
 
 /// Adapter that exposes a GitHub repository as a provider-agnostic `UpdateSource`.
@@ -224,6 +230,10 @@ impl Read for UploadProgressReader {
 
 impl GitHubReleaseProvider {
     pub fn new() -> Result<Self, String> {
+        Self::with_api_base(GITHUB_API)
+    }
+
+    pub(crate) fn with_api_base(api_base: impl Into<String>) -> Result<Self, String> {
         let client = Client::builder()
             .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
@@ -235,7 +245,24 @@ impl GitHubReleaseProvider {
         Ok(Self {
             client,
             metadata_client,
+            api_base: api_base.into().trim_end_matches('/').to_string(),
         })
+    }
+
+    fn api_get(&self, url: &str) -> reqwest::blocking::RequestBuilder {
+        let mut req = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if url.starts_with(GITHUB_API) {
+            if let Ok(token) = std::env::var("OPM_GITHUB_TOKEN") {
+                if !token.trim().is_empty() {
+                    req = req.bearer_auth(token.trim());
+                }
+            }
+        }
+        req
     }
 
     /// Create a draft release, upload its assets, and publish it.
@@ -333,7 +360,7 @@ impl GitHubReleaseProvider {
                 .ok_or_else(|| "Total release asset size is too large.".to_string())
         })?;
 
-        let base = format!("{GITHUB_API}/repos/{owner}/{repository}");
+        let base = format!("{}/repos/{owner}/{repository}", self.api_base);
         // Refuse to overwrite an existing release for this tag.
         let check_url = format!("{base}/releases/tags/{tag}");
         let check = self
@@ -504,13 +531,13 @@ impl GitHubReleaseProvider {
         validate_repository_part(owner)?;
         validate_repository_part(repository)?;
 
-        let url = format!("{GITHUB_API}/repos/{owner}/{repository}/releases/latest");
+        let url = format!(
+            "{}/repos/{owner}/{repository}/releases/latest",
+            self.api_base
+        );
 
         let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .api_get(&url)
             .send()
             .map_err(|error| format!("GitHub request failed: {error}"))?;
 
@@ -520,19 +547,24 @@ impl GitHubReleaseProvider {
             return Ok(None);
         }
 
-        if status.as_u16() == 403 {
-            return Err(
-                "GitHub denied the request. The API rate limit may have been reached.".into(),
-            );
-        }
-
         if !status.is_success() {
-            return Err(format!("GitHub returned HTTP {status}"));
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return Err(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                "latest release",
+            ));
         }
 
         let release: GitHubRelease = response
             .json()
             .map_err(|error| format!("Invalid GitHub release response: {error}"))?;
+
+        if release.tag_name.trim().is_empty() {
+            return Err("Invalid GitHub release response: missing release tag_name.".into());
+        }
 
         Ok(Some(convert_detailed_release(release)))
     }
@@ -601,13 +633,13 @@ impl GitHubReleaseProvider {
         validate_git_reference(base)?;
         validate_git_reference(head)?;
 
-        let url = format!("{GITHUB_API}/repos/{owner}/{repository}/compare/{base}...{head}");
+        let url = format!(
+            "{}/repos/{owner}/{repository}/compare/{base}...{head}",
+            self.api_base
+        );
 
         let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .api_get(&url)
             .send()
             .map_err(|error| format!("GitHub comparison request failed: {error}"))?;
 
@@ -617,14 +649,15 @@ impl GitHubReleaseProvider {
             return Err("GitHub could not find the repository, commit, or branch.".into());
         }
 
-        if status.as_u16() == 403 {
-            return Err(
-                "GitHub denied the request. The API rate limit may have been reached.".into(),
-            );
-        }
-
         if !status.is_success() {
-            return Err(format!("GitHub comparison returned HTTP {status}"));
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return Err(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                "commit comparison",
+            ));
         }
 
         let comparison: GitHubComparison = response
@@ -763,13 +796,81 @@ fn convert_release(release: GitHubRelease) -> UpstreamRelease {
     convert_detailed_release(release).release
 }
 
+fn is_rate_limit_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("rate limit") || lower.contains("http 429")
+}
+
+/// Produce a clear diagnostic message distinguishing rate limits, permission errors,
+/// auth failures, and server errors using GitHub response headers when available.
+fn classify_github_http_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+    context: &str,
+) -> String {
+    let code = status.as_u16();
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let body_lower = body.to_ascii_lowercase();
+
+    let reset_hint = if let Some(ra) = retry_after {
+        format!(" Retry after {ra}s.")
+    } else if let Some(ts) = reset {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if ts > now {
+            format!(" Rate limit resets in ~{}s (unix:{ts}).", ts - now)
+        } else {
+            format!(" Rate limit reset timestamp: unix:{ts}.")
+        }
+    } else {
+        String::new()
+    };
+
+    match code {
+        401 => format!(
+            "GitHub authentication failed (HTTP 401) while fetching {context}. Check OPM_GITHUB_TOKEN."
+        ),
+        429 => format!(
+            "GitHub API rate limit reached (HTTP 429) while fetching {context}.{reset_hint}"
+        ),
+        403 if remaining == Some("0") => format!(
+            "GitHub API rate limit exhausted (HTTP 403, X-RateLimit-Remaining: 0) while fetching {context}.{reset_hint} Set OPM_GITHUB_TOKEN to increase limits."
+        ),
+        403 if body_lower.contains("secondary rate limit")
+            || body_lower.contains("abuse detection")
+            || retry_after.is_some() =>
+        {
+            format!(
+                "GitHub secondary rate limit triggered (HTTP 403) while fetching {context}.{reset_hint}"
+            )
+        }
+        403 => format!(
+            "GitHub denied access (HTTP 403 permission error) while fetching {context}. Repository may be private, restricted, or require additional token permissions."
+        ),
+        500..=599 => {
+            format!("GitHub service error (HTTP {status}) while fetching {context}. Retry later.")
+        }
+        _ => format!("GitHub returned HTTP {status} while fetching {context}."),
+    }
+}
+
 fn convert_detailed_release(release: GitHubRelease) -> DetailedRelease {
-    // GitHub tags commonly use v1.2.3, while OPM compares 1.2.3.
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name)
-        .to_string();
+    // GitHub tags commonly use v1.2.3 (or V1.2.3), while OPM compares 1.2.3.
+    let version = crate::audit::normalize_version_str(&release.tag_name).to_string();
 
     let assets = release
         .assets
@@ -841,6 +942,545 @@ fn convert_comparison(comparison: GitHubComparison) -> CommitComparison {
         files,
         url: comparison.html_url,
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoMetaResponse {
+    name: String,
+    owner: GitHubAuthor,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default = "default_branch_name")]
+    default_branch: String,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    fork: bool,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    topics: Vec<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    pushed_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    license: Option<GitHubLicense>,
+    #[serde(default)]
+    permissions: Option<GitHubPermissions>,
+}
+
+fn default_branch_name() -> String {
+    "main".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubLicense {
+    #[serde(default)]
+    spdx_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubPermissions {
+    #[serde(default)]
+    push: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTreeResponse {
+    #[serde(default)]
+    tree: Vec<GitHubTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAdvisoryResponse {
+    ghsa_id: String,
+    #[serde(default)]
+    cve_id: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubContentFileResponse {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+/// Live GitHub REST API inspector for universal repository analysis.
+pub struct GitHubRepositoryInspector {
+    client: Client,
+    provider: GitHubReleaseProvider,
+    api_base: String,
+}
+
+impl GitHubRepositoryInspector {
+    pub fn new() -> Result<Self, String> {
+        Self::with_api_base(GITHUB_API)
+    }
+
+    pub(crate) fn with_api_base(api_base: impl Into<String>) -> Result<Self, String> {
+        let base = api_base.into().trim_end_matches('/').to_string();
+        let client = Client::builder()
+            .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            client,
+            provider: GitHubReleaseProvider::with_api_base(&base)?,
+            api_base: base,
+        })
+    }
+
+    fn get_github(&self, url: &str) -> Result<reqwest::blocking::Response, String> {
+        let mut req = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if url.starts_with(GITHUB_API) {
+            if let Ok(token) = std::env::var("OPM_GITHUB_TOKEN") {
+                if !token.trim().is_empty() {
+                    req = req.bearer_auth(token.trim());
+                }
+            }
+        }
+        req.send()
+            .map_err(|error| format!("GitHub request failed: {error}"))
+    }
+
+    fn fetch_metadata(&self, owner: &str, repo: &str) -> Result<RepositoryMetadata, String> {
+        let url = format!("{}/repos/{owner}/{repo}", self.api_base);
+        let response = self.get_github(&url)?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Err(format!(
+                "Repository '{owner}/{repo}' was not found (or is private)."
+            ));
+        }
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return Err(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                &format!("metadata for '{owner}/{repo}'"),
+            ));
+        }
+        let meta: GitHubRepoMetaResponse = response
+            .json()
+            .map_err(|e| format!("Invalid GitHub repository metadata response: {e}"))?;
+
+        Ok(RepositoryMetadata {
+            owner: meta.owner.login.unwrap_or_else(|| owner.to_string()),
+            name: meta.name,
+            description: meta.description,
+            primary_language: meta.language,
+            default_branch: meta.default_branch,
+            archived: meta.archived,
+            disabled: meta.disabled,
+            fork: meta.fork,
+            empty: meta.size == 0,
+            license: meta
+                .license
+                .and_then(|l| l.spdx_id)
+                .filter(|s| s != "NOASSERTION"),
+            topics: meta.topics,
+            homepage: meta.homepage.filter(|h| !h.trim().is_empty()),
+            pushed_at: meta.pushed_at,
+            updated_at: meta.updated_at,
+            viewer_can_push: meta.permissions.map(|p| p.push),
+            restriction_note: None,
+        })
+    }
+
+    fn fetch_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> InspectionData<Vec<RepoFileEntry>> {
+        let url = format!(
+            "{}/repos/{owner}/{repo}/git/trees/{branch}?recursive=1",
+            self.api_base
+        );
+        let response = match self.get_github(&url) {
+            Ok(resp) => resp,
+            Err(err) => return InspectionData::Unavailable(err),
+        };
+        let status = response.status();
+        if status.as_u16() == 409 {
+            // GitHub returns 409 Conflict for an empty repository.
+            return InspectionData::Available(Vec::new());
+        }
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return InspectionData::Unavailable(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                "repository file tree",
+            ));
+        }
+        let tree_resp: GitHubTreeResponse = match response.json() {
+            Ok(t) => t,
+            Err(e) => return InspectionData::Unavailable(format!("Invalid tree JSON: {e}")),
+        };
+
+        let entries = tree_resp
+            .tree
+            .into_iter()
+            .map(|e| RepoFileEntry {
+                is_dir: e.entry_type == "tree",
+                executable: e.mode == "100755",
+                size: e.size.unwrap_or(0),
+                path: e.path,
+            })
+            .collect();
+
+        if tree_resp.truncated {
+            InspectionData::Partial {
+                data: entries,
+                reason: "GitHub recursive tree response was truncated; analysis reflects a partial file list.".into(),
+            }
+        } else {
+            InspectionData::Available(entries)
+        }
+    }
+
+    fn fetch_small_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+    ) -> Result<Option<String>, String> {
+        let url = format!("{}/repos/{owner}/{repo}/contents/{path}", self.api_base);
+        let response = self.get_github(&url)?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return Err(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                &format!("file '{path}'"),
+            ));
+        }
+        let file: GitHubContentFileResponse = response
+            .json()
+            .map_err(|e| format!("Invalid contents JSON for '{path}': {e}"))?;
+        if file.encoding.as_deref() != Some("base64") {
+            return Ok(None);
+        }
+        let Some(encoded) = file.content else {
+            return Ok(None);
+        };
+        let decoded = decode_base64(&encoded)
+            .ok_or_else(|| format!("Invalid base64 payload for '{path}'"))?;
+        if decoded.len() > 256 * 1024 {
+            return Ok(None);
+        }
+        String::from_utf8(decoded)
+            .map(Some)
+            .map_err(|_| format!("File '{path}' is not valid UTF-8"))
+    }
+
+    fn fetch_latest_commit_date(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> InspectionData<Option<String>> {
+        let url = format!(
+            "{}/repos/{owner}/{repo}/commits?sha={branch}&per_page=1",
+            self.api_base
+        );
+        let response = match self.get_github(&url) {
+            Ok(resp) => resp,
+            Err(err) => return InspectionData::Unavailable(err),
+        };
+        let status = response.status();
+        if status.as_u16() == 409 {
+            return InspectionData::Available(None);
+        }
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return InspectionData::Unavailable(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                "latest commit date",
+            ));
+        }
+        let commits: Vec<GitHubCommit> = match response.json() {
+            Ok(c) => c,
+            Err(e) => return InspectionData::Unavailable(format!("Invalid commits JSON: {e}")),
+        };
+        let date = commits
+            .into_iter()
+            .next()
+            .and_then(|c| c.commit.author)
+            .and_then(|a| a.date);
+        InspectionData::Available(date)
+    }
+
+    fn fetch_advisories(&self, owner: &str, repo: &str) -> InspectionData<Vec<SecurityAdvisory>> {
+        let url = format!("{}/repos/{owner}/{repo}/security-advisories", self.api_base);
+        let response = match self.get_github(&url) {
+            Ok(resp) => resp,
+            Err(err) => return InspectionData::Unavailable(err),
+        };
+        let status = response.status();
+        if status.as_u16() == 404 {
+            // Security advisories may simply be disabled or unavailable for this repo.
+            return InspectionData::Unavailable(
+                "Repository security advisories endpoint returned 404 (disabled or unavailable)."
+                    .into(),
+            );
+        }
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let body = response.text().unwrap_or_default();
+            return InspectionData::Unavailable(classify_github_http_error(
+                status,
+                &headers,
+                &body,
+                "security advisories",
+            ));
+        }
+        let list: Vec<GitHubAdvisoryResponse> = match response.json() {
+            Ok(v) => v,
+            Err(e) => return InspectionData::Unavailable(format!("Invalid advisories JSON: {e}")),
+        };
+        InspectionData::Available(
+            list.into_iter()
+                .map(|a| SecurityAdvisory {
+                    id: a.ghsa_id,
+                    cve_id: a.cve_id,
+                    severity: a.severity.unwrap_or_else(|| "UNKNOWN".into()),
+                    summary: a.summary.unwrap_or_default(),
+                    url: a.html_url,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl RepositoryInspector for GitHubRepositoryInspector {
+    fn inspect(
+        &self,
+        spec: &GitHubRepoSpec,
+        target_os: &str,
+        target_arch: &str,
+    ) -> Result<RepositorySnapshot, String> {
+        let metadata = self.fetch_metadata(&spec.owner, &spec.repo)?;
+        let mut rate_limited: Option<String> = None;
+
+        let tree = if metadata.empty {
+            InspectionData::Available(Vec::new())
+        } else {
+            let t = self.fetch_tree(&spec.owner, &spec.repo, &metadata.default_branch);
+            if let InspectionData::Unavailable(ref msg) = t {
+                if is_rate_limit_error_message(msg) {
+                    rate_limited = Some(msg.clone());
+                }
+            }
+            t
+        };
+
+        let latest_commit_date = if metadata.empty {
+            InspectionData::Available(None)
+        } else if let Some(ref reason) = rate_limited {
+            InspectionData::Unavailable(format!(
+                "Skipped commits check to avoid repeated rate-limited requests: {reason}"
+            ))
+        } else {
+            let c =
+                self.fetch_latest_commit_date(&spec.owner, &spec.repo, &metadata.default_branch);
+            if let InspectionData::Unavailable(ref msg) = c {
+                if is_rate_limit_error_message(msg) {
+                    rate_limited = Some(msg.clone());
+                }
+            }
+            c
+        };
+
+        let latest_release = if let Some(ref reason) = rate_limited {
+            InspectionData::Unavailable(format!(
+                "Skipped release check to avoid repeated rate-limited requests: {reason}"
+            ))
+        } else {
+            match self.provider.fetch_latest_detailed(&spec.owner, &spec.repo) {
+                Ok(rel) => InspectionData::Available(rel),
+                Err(err) => {
+                    if is_rate_limit_error_message(&err) {
+                        rate_limited = Some(err.clone());
+                    }
+                    InspectionData::Unavailable(err)
+                }
+            }
+        };
+
+        let advisories = if let Some(ref reason) = rate_limited {
+            InspectionData::Unavailable(format!(
+                "Skipped security advisories check due to rate limit: {reason}"
+            ))
+        } else {
+            let adv = self.fetch_advisories(&spec.owner, &spec.repo);
+            if let InspectionData::Unavailable(ref msg) = adv {
+                if is_rate_limit_error_message(msg) {
+                    rate_limited = Some(msg.clone());
+                }
+            }
+            adv
+        };
+
+        // Fetch only small, high-signal root manifests, README, and install scripts.
+        let mut file_contents = BTreeMap::new();
+        let tree_entries = match &tree {
+            InspectionData::Available(entries) => Some(entries.as_slice()),
+            InspectionData::Partial { data, .. } => Some(data.as_slice()),
+            _ => None,
+        };
+        if let (None, Some(entries)) = (&rate_limited, tree_entries) {
+            let interested = [
+                "Cargo.toml",
+                "package.json",
+                "pyproject.toml",
+                "setup.py",
+                "requirements.txt",
+                "go.mod",
+                "Makefile",
+                "opm.toml",
+                "README.md",
+                "bootstrap.sh",
+                "brew.sh",
+                "install.sh",
+                "setup.sh",
+            ];
+            for entry in entries {
+                if rate_limited.is_some() {
+                    break;
+                }
+                if entry.is_dir || entry.size > 128 * 1024 {
+                    continue;
+                }
+                if interested
+                    .iter()
+                    .any(|target| entry.path.eq_ignore_ascii_case(target))
+                {
+                    match self.fetch_small_file(&spec.owner, &spec.repo, &entry.path) {
+                        Ok(Some(text)) => {
+                            file_contents.insert(entry.path.clone(), text);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if is_rate_limit_error_message(&err) {
+                                rate_limited = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-check checksum asset text if present so conflicting digests can be detected.
+        if let InspectionData::Available(Some(ref rel)) = latest_release {
+            for asset in &rel.assets {
+                let lower = asset.name.to_ascii_lowercase();
+                if (lower.ends_with(".sha256")
+                    || lower == "sha256sums"
+                    || lower == "sha256sums.txt"
+                    || lower == "checksums.txt")
+                    && asset.size <= 64 * 1024
+                {
+                    if let Ok(text) = self
+                        .provider
+                        .fetch_text_asset(&asset.download_url, 64 * 1024)
+                    {
+                        file_contents.insert(asset.name.clone(), text);
+                    }
+                }
+            }
+        }
+
+        Ok(RepositorySnapshot {
+            metadata,
+            tree,
+            file_contents,
+            latest_release,
+            latest_commit_date,
+            advisories,
+            dependabot_alerts: InspectionData::NotChecked,
+            target_os: target_os.to_string(),
+            target_arch: target_arch.to_string(),
+            reference_date: None,
+        })
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1085,5 +1725,148 @@ mod tests {
                 "Must not create destination dir for rejected URL: {url}"
             );
         }
+    }
+
+    fn spawn_fixture_server(responses: Vec<String>) -> String {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            for raw in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(raw.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    fn http_resp(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn distinguishes_rate_limits_permissions_unavailable_and_malformed_responses() {
+        let base = spawn_fixture_server(vec![
+            // 1. 403 primary rate limit exhausted
+            http_resp(
+                "403 Forbidden",
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1999999999\r\n",
+                r#"{"message":"API rate limit exceeded"}"#,
+            ),
+            // 2. 403 permission denied (not rate limited)
+            http_resp(
+                "403 Forbidden",
+                "X-RateLimit-Remaining: 42\r\n",
+                r#"{"message":"Resource not accessible by integration"}"#,
+            ),
+            // 3. 429 too many requests with Retry-After
+            http_resp(
+                "429 Too Many Requests",
+                "Retry-After: 60\r\n",
+                r#"{"message":"You have exceeded a secondary rate limit"}"#,
+            ),
+            // 4. 404 no release
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            // 5. 500 server error
+            http_resp("500 Internal Server Error", "", r#"{"message":"boom"}"#),
+            // 6. Malformed JSON
+            http_resp("200 OK", "", "{not-json"),
+            // 7. Missing/empty release tag
+            http_resp("200 OK", "", r#"{"tag_name":"   ","assets":[]}"#),
+        ]);
+
+        let provider = GitHubReleaseProvider::with_api_base(&base).unwrap();
+
+        let rl_err = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(rl_err.contains("rate limit exhausted"));
+        assert!(rl_err.contains("X-RateLimit-Remaining: 0"));
+
+        let perm_err = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(perm_err.contains("permission error"));
+        assert!(!perm_err.contains("rate limit exhausted"));
+
+        let err_429 = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(err_429.contains("HTTP 429"));
+        assert!(err_429.contains("Retry after 60s"));
+
+        assert!(
+            provider
+                .fetch_latest_detailed("Reingl", "OPM")
+                .unwrap()
+                .is_none()
+        );
+
+        let err_500 = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(err_500.contains("500"));
+
+        let err_json = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(err_json.contains("Invalid GitHub release response"));
+
+        let err_tag = provider.fetch_latest_detailed("Reingl", "OPM").unwrap_err();
+        assert!(err_tag.contains("missing release tag_name"));
+    }
+
+    #[test]
+    fn inspector_surfaces_truncated_tree_and_short_circuits_after_rate_limit() {
+        let base_truncated = spawn_fixture_server(vec![
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"name":"demo","owner":{"login":"ex"},"default_branch":"main","size":10}"#,
+            ),
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"truncated":true,"tree":[{"path":"README.md","type":"blob","mode":"100644","size":10}]}"#,
+            ),
+            http_resp(
+                "200 OK",
+                "",
+                r#"[{"sha":"abc","commit":{"message":"init","author":{"date":"2026-12-01T00:00:00Z"}}}]"#,
+            ),
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+        ]);
+
+        let inspector = GitHubRepositoryInspector::with_api_base(&base_truncated).unwrap();
+        let spec = GitHubRepoSpec::parse("ex/demo").unwrap();
+        let snap = inspector.inspect(&spec, "android", "aarch64").unwrap();
+        assert!(matches!(snap.tree, InspectionData::Partial { .. }));
+        assert!(matches!(snap.advisories, InspectionData::Unavailable(_)));
+
+        // When tree hits 429 rate limit, secondary calls are skipped instead of hammering the API.
+        let base_rl = spawn_fixture_server(vec![
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"name":"demo","owner":{"login":"ex"},"default_branch":"main","size":10}"#,
+            ),
+            http_resp(
+                "429 Too Many Requests",
+                "Retry-After: 30\r\n",
+                r#"{"message":"rate limit"}"#,
+            ),
+        ]);
+        let inspector_rl = GitHubRepositoryInspector::with_api_base(&base_rl).unwrap();
+        let snap_rl = inspector_rl.inspect(&spec, "android", "aarch64").unwrap();
+        assert!(matches!(snap_rl.tree, InspectionData::Unavailable(_)));
+        assert!(
+            matches!(snap_rl.advisories, InspectionData::Unavailable(ref m) if m.contains("Skipped"))
+        );
+        assert!(
+            matches!(snap_rl.latest_release, InspectionData::Unavailable(ref m) if m.contains("Skipped"))
+        );
     }
 }

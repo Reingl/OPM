@@ -95,6 +95,39 @@ impl PackageChangelog {
         Ok(())
     }
 
+    pub fn to_markdown(&self) -> String {
+        let mut markdown = format!(
+            "# {} {}\n\n{}\n",
+            self.package,
+            self.version,
+            self.summary.trim()
+        );
+
+        let categories: [(&str, &[String]); 8] = [
+            ("Features", &self.changes.features),
+            ("Fixes", &self.changes.fixes),
+            ("Improvements", &self.changes.improvements),
+            ("Breaking Changes", &self.changes.breaking_changes),
+            ("Security", &self.changes.security),
+            ("Deprecated", &self.changes.deprecated),
+            ("Removed", &self.changes.removed),
+            ("Other", &self.changes.other),
+        ];
+
+        for (title, entries) in categories {
+            if entries.is_empty() {
+                continue;
+            }
+
+            markdown.push_str(&format!("\n## {title}\n\n"));
+            for entry in entries {
+                markdown.push_str(&format!("- {}\n", entry.trim()));
+            }
+        }
+
+        markdown
+    }
+
     pub fn to_toml(&self) -> Result<String, String> {
         self.validate()?;
         toml::to_string_pretty(self).map_err(|error| error.to_string())

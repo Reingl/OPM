@@ -1,12 +1,12 @@
 use crate::audit::{
     AuditStatus, DetailedRelease, ReleaseChanges, UpstreamRelease, UpstreamReleaseAsset,
-    parse_release_notes,
+    parse_release_notes, parse_semver,
 };
 use crate::changelog::PackageChangelog;
+use crate::error::ErrorCode;
 use crate::receipts::sha256_file;
 use crate::{host_architecture, host_os};
 use flate2::read::GzDecoder;
-use semver::Version;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -55,6 +55,7 @@ pub struct UpdatePlan {
     pub checksum_asset: Option<UpstreamReleaseAsset>,
     pub checksum_available: bool,
     pub checksum_source: Option<String>,
+    pub checksum_sha256: Option<String>,
     pub changelog: ChangelogStatus,
     pub error: Option<String>,
 }
@@ -160,7 +161,7 @@ pub fn check_for_update_for_platform(
     target_os: &str,
     target_arch: &str,
 ) -> UpdatePlan {
-    let installed = match Version::parse(installed_version) {
+    let installed = match parse_semver(installed_version) {
         Ok(version) => version,
         Err(error) => {
             return failed_plan(
@@ -187,7 +188,7 @@ pub fn check_for_update_for_platform(
         }
     };
 
-    let latest = match Version::parse(&detailed.release.version) {
+    let latest = match parse_semver(&detailed.release.version) {
         Ok(version) => version,
         Err(error) => {
             return failed_plan(
@@ -253,11 +254,11 @@ pub fn check_for_update_for_platform(
         None => (None, None),
     };
 
-    let has_provider_digest = asset
+    let provider_digest = asset
         .as_ref()
         .and_then(|selected| selected.digest.as_deref())
-        .and_then(|digest| parse_provider_digest(digest).ok())
-        .is_some();
+        .and_then(|digest| parse_provider_digest(digest).ok());
+    let has_provider_digest = provider_digest.is_some();
 
     let (checksum_available, checksum_source) = if checksum_error.is_some() {
         (false, None)
@@ -270,10 +271,44 @@ pub fn check_for_update_for_platform(
         }
     };
 
+    let (checksum_sha256, checksum_error) = if let Some(err) = checksum_error {
+        (None, Some(err))
+    } else if let (Some(selected), Some(cs)) = (asset.as_ref(), checksum_asset.as_ref()) {
+        match source
+            .fetch_text_asset(&cs.download_url, MAX_METADATA_ASSET_BYTES)
+            .and_then(|content| parse_checksum_file(&content, &selected.name))
+        {
+            Ok(from_file) => {
+                if let Some(ref from_digest) = provider_digest {
+                    if &from_file != from_digest {
+                        (
+                            None,
+                            Some(format!(
+                                "Checksum mismatch between checksum asset ({from_file}) and provider digest ({from_digest})."
+                            )),
+                        )
+                    } else {
+                        (Some(from_file), None)
+                    }
+                } else {
+                    (Some(from_file), None)
+                }
+            }
+            // If fetching the checksum asset fails during preview, keep provider digest if present.
+            Err(_) => (provider_digest, None),
+        }
+    } else {
+        (provider_digest, None)
+    };
+
+    let checksum_available = checksum_available && checksum_error.is_none();
+
     UpdatePlan {
         status,
-        installed_version: installed_version.to_string(),
-        available_version: Some(detailed.release.version),
+        installed_version: crate::audit::normalize_version_str(installed_version).to_string(),
+        available_version: Some(
+            crate::audit::normalize_version_str(&detailed.release.version).to_string(),
+        ),
         release_title: detailed.release.title,
         release_date: detailed
             .release
@@ -290,6 +325,7 @@ pub fn check_for_update_for_platform(
         checksum_asset,
         checksum_available,
         checksum_source,
+        checksum_sha256,
         changelog,
         error: checksum_error,
     }
@@ -317,6 +353,7 @@ fn failed_plan(
         checksum_asset: None,
         checksum_available: false,
         checksum_source: None,
+        checksum_sha256: None,
         changelog: ChangelogStatus::Missing,
         error: Some(error),
     }
@@ -362,8 +399,8 @@ pub fn resolve_changelog(
             };
         }
 
-        let changelog_ver = Version::parse(&changelog.version);
-        let release_ver = Version::parse(&release.version);
+        let changelog_ver = parse_semver(&changelog.version);
+        let release_ver = parse_semver(&release.version);
 
         match (changelog_ver, release_ver) {
             (Ok(cv), Ok(rv)) if cv == rv => return ChangelogStatus::Structured(changelog),
@@ -601,6 +638,8 @@ pub fn parse_checksum_file(content: &str, expected_filename: &str) -> Result<Str
         return Ok(lines[0].to_ascii_lowercase());
     }
 
+    let mut matched: Option<String> = None;
+
     for line in &lines {
         let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
         let hash = parts.next().unwrap_or_default().trim();
@@ -619,13 +658,22 @@ pub fn parse_checksum_file(content: &str, expected_filename: &str) -> Result<Str
                     "Invalid SHA-256 checksum for '{expected_filename}'."
                 ));
             }
-            return Ok(hash.to_ascii_lowercase());
+            let normalized = hash.to_ascii_lowercase();
+            if let Some(ref existing) = matched {
+                if existing != &normalized {
+                    return Err(format!(
+                        "Conflicting SHA-256 checksum entries for '{expected_filename}'."
+                    ));
+                }
+            } else {
+                matched = Some(normalized);
+            }
         }
     }
 
-    Err(format!(
-        "Checksum file does not contain an entry for '{expected_filename}'."
-    ))
+    matched.ok_or_else(|| {
+        format!("Checksum file does not contain an entry for '{expected_filename}'.")
+    })
 }
 
 /// Resolve and cross-check the expected SHA-256 digest for the selected asset.
@@ -772,16 +820,30 @@ pub fn extract_binary_from_tar_gz(
             .open(&out_path)
             .map_err(|error| format!("Cannot create extracted executable: {error}"))?;
 
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|error| format!("Failed extracting executable: {error}"))?;
+        let extract_result = (|| -> Result<(), String> {
+            let copied = std::io::copy(&mut entry, &mut out_file)
+                .map_err(|error| format!("Failed extracting executable: {error}"))?;
 
-        out_file
-            .sync_all()
-            .map_err(|error| format!("Cannot sync extracted executable: {error}"))?;
+            if copied != size {
+                return Err(format!(
+                    "Incomplete extracted executable: expected {size} bytes, got {copied}"
+                ));
+            }
 
-        drop(out_file);
+            out_file
+                .sync_all()
+                .map_err(|error| format!("Cannot sync extracted executable: {error}"))?;
 
-        ensure_executable_permissions(&out_path)?;
+            drop(out_file);
+
+            ensure_executable_permissions(&out_path)
+        })();
+
+        if let Err(err) = extract_result {
+            let _ = fs::remove_file(&out_path);
+            return Err(err);
+        }
+
         extracted = Some(out_path);
     }
 
@@ -831,10 +893,10 @@ pub fn verify_executable_version(path: &Path, expected_version: &str) -> Result<
         .strip_prefix("opm ")
         .ok_or_else(|| format!("Unexpected --version output: '{version_text}'"))?;
 
-    let reported_ver = Version::parse(reported.trim())
+    let reported_ver = parse_semver(reported.trim())
         .map_err(|error| format!("Invalid version reported by binary '{reported}': {error}"))?;
 
-    let expected_ver = Version::parse(expected_version)
+    let expected_ver = parse_semver(expected_version)
         .map_err(|error| format!("Invalid expected version '{expected_version}': {error}"))?;
 
     if reported_ver != expected_ver {
@@ -857,6 +919,162 @@ pub fn replace_executable_safely<F>(
 ) -> Result<ReplacementReport, String>
 where
     F: FnOnce(&Path) -> Result<(), String>,
+{
+    replace_executable_safely_inner(
+        installed,
+        candidate,
+        expected_candidate_sha256,
+        verify,
+        &mut None,
+        &mut |_| RecoveryDecision::Proceed,
+        &mut |_| {},
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementFailure {
+    pub message: String,
+    pub code: ErrorCode,
+    pub critical: bool,
+    pub recovery: Option<String>,
+    pub rollback_restored: bool,
+    pub backup_path: Option<PathBuf>,
+    pub manual_restore_command: Option<String>,
+}
+
+/// Decision returned by the recovery cancellation gate before restoration starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    Proceed,
+    Abort,
+}
+
+/// Verified context exposed to the recovery cancellation gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryContext {
+    pub installed_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub previous_sha256: String,
+    pub candidate_sha256: String,
+    pub verify_error: String,
+}
+
+/// Format a safe, copy-pasteable manual restoration command preserving shell safety.
+pub fn manual_restore_command(backup: &Path, installed: &Path) -> String {
+    let q = |p: &Path| {
+        let s = p.display().to_string();
+        format!("'{}'", s.replace('\'', "'\\''"))
+    };
+    format!(
+        "cp -- {} {} && chmod 755 {}",
+        q(backup),
+        q(installed),
+        q(installed)
+    )
+}
+
+/// Lifecycle events emitted during automatic rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryEvent {
+    Started,
+    Succeeded,
+    Failed,
+}
+
+pub fn replace_executable_safely_detailed<F>(
+    installed: &Path,
+    candidate: &Path,
+    expected_candidate_sha256: &str,
+    verify: F,
+) -> Result<ReplacementReport, ReplacementFailure>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    replace_executable_safely_detailed_with_recovery(
+        installed,
+        candidate,
+        expected_candidate_sha256,
+        verify,
+        |_| {},
+    )
+}
+
+/// Detailed replacement with automatic rollback lifecycle notifications.
+pub fn replace_executable_safely_detailed_with_recovery<F, C>(
+    installed: &Path,
+    candidate: &Path,
+    expected_candidate_sha256: &str,
+    verify: F,
+    on_recovery: C,
+) -> Result<ReplacementReport, ReplacementFailure>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+    C: FnMut(RecoveryEvent),
+{
+    replace_executable_safely_with_cancellation(
+        installed,
+        candidate,
+        expected_candidate_sha256,
+        verify,
+        |_| RecoveryDecision::Proceed,
+        on_recovery,
+    )
+}
+
+/// Detailed replacement with a pre-restoration cancellation gate.
+///
+/// If `on_cancel_gate` returns `RecoveryDecision::Abort`, OPM leaves the failed replacement
+/// at `installed`, preserves the verified backup at `backup_path`, and returns
+/// `ErrorCode::RecoveryAborted` (`OPM-R0003`) with exact manual restoration instructions.
+pub fn replace_executable_safely_with_cancellation<F, G, C>(
+    installed: &Path,
+    candidate: &Path,
+    expected_candidate_sha256: &str,
+    verify: F,
+    mut on_cancel_gate: G,
+    mut on_recovery: C,
+) -> Result<ReplacementReport, ReplacementFailure>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+    G: FnMut(&RecoveryContext) -> RecoveryDecision,
+    C: FnMut(RecoveryEvent),
+{
+    let mut failure = None;
+    replace_executable_safely_inner(
+        installed,
+        candidate,
+        expected_candidate_sha256,
+        verify,
+        &mut failure,
+        &mut on_cancel_gate,
+        &mut on_recovery,
+    )
+    .map_err(|message| {
+        failure.unwrap_or(ReplacementFailure {
+            message,
+            code: ErrorCode::OperationFailed,
+            critical: false,
+            recovery: None,
+            rollback_restored: false,
+            backup_path: None,
+            manual_restore_command: None,
+        })
+    })
+}
+
+fn replace_executable_safely_inner<F, G, C>(
+    installed: &Path,
+    candidate: &Path,
+    expected_candidate_sha256: &str,
+    verify: F,
+    failure_state: &mut Option<ReplacementFailure>,
+    on_cancel_gate: &mut G,
+    on_recovery: &mut C,
+) -> Result<ReplacementReport, String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+    G: FnMut(&RecoveryContext) -> RecoveryDecision,
+    C: FnMut(RecoveryEvent),
 {
     if !installed.is_file() {
         return Err(format!(
@@ -1024,10 +1242,44 @@ where
         ));
     }
 
-    // Verify the replacement in place; roll back automatically on failure.
+    // Verify the replacement in place; offer cancellation gate then roll back automatically on failure.
     if let Err(verify_error) = verify(installed) {
+        let context = RecoveryContext {
+            installed_path: installed.to_path_buf(),
+            backup_path: backup.clone(),
+            previous_sha256: previous_sha256.clone(),
+            candidate_sha256: candidate_hash.clone(),
+            verify_error: verify_error.clone(),
+        };
+
+        if on_cancel_gate(&context) == RecoveryDecision::Abort {
+            let restore_cmd = manual_restore_command(&backup, installed);
+            let recovery = format!(
+                "Verified backup preserved at: {}\nFailed replacement left at: {}\nManual restore command:\n  {restore_cmd}",
+                backup.display(),
+                installed.display()
+            );
+            let message = format!(
+                "Automatic recovery aborted by user before restoration began (original verification error: {verify_error})."
+            );
+            *failure_state = Some(ReplacementFailure {
+                message: message.clone(),
+                code: ErrorCode::RecoveryAborted,
+                critical: true,
+                recovery: Some(recovery),
+                rollback_restored: false,
+                backup_path: Some(backup),
+                manual_restore_command: Some(restore_cmd),
+            });
+            return Err(message);
+        }
+
+        on_recovery(RecoveryEvent::Started);
+
+        let mut backup_still_at_path = true;
         let rollback_result = (|| -> Result<(), String> {
             fs::rename(&backup, installed).map_err(|error| format!("rename failed: {error}"))?;
+            backup_still_at_path = false;
 
             let restored_hash = sha256_file(installed)?;
             if restored_hash != previous_sha256 {
@@ -1037,17 +1289,65 @@ where
             Ok(())
         })();
 
+        on_recovery(if rollback_result.is_ok() {
+            RecoveryEvent::Succeeded
+        } else {
+            RecoveryEvent::Failed
+        });
+
         match rollback_result {
             Ok(()) => {
-                return Err(format!(
+                let message = format!(
                     "Replacement verification failed ({verify_error}). Previous OPM executable was restored cleanly."
-                ));
+                );
+                *failure_state = Some(ReplacementFailure {
+                    message: message.clone(),
+                    code: ErrorCode::OperationFailed,
+                    critical: false,
+                    recovery: Some(
+                        "The previous executable was restored and its SHA-256 checksum verified."
+                            .to_string(),
+                    ),
+                    rollback_restored: true,
+                    backup_path: None,
+                    manual_restore_command: None,
+                });
+                return Err(message);
             }
             Err(rollback_error) => {
-                return Err(format!(
-                    "Replacement verification failed ({verify_error}) AND automatic rollback failed ({rollback_error}). Recoverable backup remains at: {}",
-                    backup.display()
-                ));
+                let (recovery, saved_backup_path, restore_cmd) = if backup_still_at_path {
+                    let cmd = manual_restore_command(&backup, installed);
+                    (
+                        format!(
+                            "The recovery backup remains at {}. Preserve it for manual restoration.\nManual restore command:\n  {cmd}",
+                            backup.display()
+                        ),
+                        Some(backup),
+                        Some(cmd),
+                    )
+                } else {
+                    (
+                        format!(
+                            "The backup was moved to {}, but its SHA-256 checksum did not match the previous executable. Do not trust the restored binary; reinstall OPM from a verified release archive.",
+                            installed.display()
+                        ),
+                        None,
+                        None,
+                    )
+                };
+                let message = format!(
+                    "Replacement verification failed ({verify_error}) AND automatic rollback failed ({rollback_error}). {recovery}"
+                );
+                *failure_state = Some(ReplacementFailure {
+                    message: message.clone(),
+                    code: ErrorCode::RollbackFailed,
+                    critical: true,
+                    recovery: Some(recovery),
+                    rollback_restored: false,
+                    backup_path: saved_backup_path,
+                    manual_restore_command: restore_cmd,
+                });
+                return Err(message);
             }
         }
     }
@@ -1407,6 +1707,79 @@ other = ["Updated README documentation"]
 
         assert!(err.contains("SHA-256 mismatch"));
         assert_eq!(fs::read(&installed).unwrap(), b"old-opm-binary");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_events_report_successful_rollback_in_order() {
+        let dir = temp_dir("recovery-events-success");
+        let installed = dir.join("opm");
+        let candidate = dir.join("candidate-opm");
+
+        fs::write(&installed, b"original-working-opm").unwrap();
+        fs::write(&candidate, b"broken-new-opm").unwrap();
+        ensure_executable_permissions(&installed).unwrap();
+
+        let candidate_hash = sha256_file(&candidate).unwrap();
+        let mut events = Vec::new();
+
+        let failure = replace_executable_safely_detailed_with_recovery(
+            &installed,
+            &candidate,
+            &candidate_hash,
+            |_| Err("simulated verification failure".into()),
+            |event| events.push(event),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            events,
+            vec![RecoveryEvent::Started, RecoveryEvent::Succeeded]
+        );
+        assert!(failure.rollback_restored);
+        assert!(!failure.critical);
+        assert_eq!(fs::read(&installed).unwrap(), b"original-working-opm");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_events_report_failed_rollback_and_preserve_backup() {
+        let dir = temp_dir("recovery-events-failure");
+        let installed = dir.join("opm");
+        let candidate = dir.join("candidate-opm");
+        let backup = dir.join(format!(".opm.{}.backup", std::process::id()));
+
+        fs::write(&installed, b"original-working-opm").unwrap();
+        fs::write(&candidate, b"broken-new-opm").unwrap();
+        ensure_executable_permissions(&installed).unwrap();
+
+        let candidate_hash = sha256_file(&candidate).unwrap();
+        let mut events = Vec::new();
+
+        let failure = replace_executable_safely_detailed_with_recovery(
+            &installed,
+            &candidate,
+            &candidate_hash,
+            |path| {
+                fs::remove_file(path).unwrap();
+                fs::create_dir(path).unwrap();
+                Err("simulated verification failure".into())
+            },
+            |event| events.push(event),
+        )
+        .unwrap_err();
+
+        assert_eq!(events, vec![RecoveryEvent::Started, RecoveryEvent::Failed]);
+        assert_eq!(failure.code, ErrorCode::RollbackFailed);
+        assert!(failure.critical);
+        assert!(!failure.rollback_restored);
+        assert!(backup.is_file());
+        assert!(failure.recovery.as_deref().unwrap().contains("Preserve it"));
+
+        // Clean up only this test's temporary files.
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_file(&backup).unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1922,6 +2295,179 @@ other = ["Updated README documentation"]
             extract_binary_from_tar_gz(&good, &good_out, "windows")
                 .unwrap_err()
                 .contains("Unsupported target operating system")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn aborted_recovery_preserves_verified_backup_and_returns_r0003() {
+        let dir = temp_dir("recovery-abort");
+        let installed = dir.join("opm");
+        let candidate = dir.join("bad-opm");
+        let original_bytes = b"verified-original-opm-binary";
+        let failed_bytes = b"broken-candidate-opm-binary";
+
+        fs::write(&installed, original_bytes).unwrap();
+        fs::write(&candidate, failed_bytes).unwrap();
+        ensure_executable_permissions(&installed).unwrap();
+
+        let original_hash = sha256_file(&installed).unwrap();
+        let candidate_hash = sha256_file(&candidate).unwrap();
+        let mut recovery_events = Vec::new();
+        let mut seen_ctx = None;
+
+        let failure = replace_executable_safely_with_cancellation(
+            &installed,
+            &candidate,
+            &candidate_hash,
+            |_| Err("simulated verification failure".into()),
+            |ctx| {
+                seen_ctx = Some(ctx.clone());
+                RecoveryDecision::Abort
+            },
+            |event| recovery_events.push(event),
+        )
+        .unwrap_err();
+
+        // Must return OPM-R0003 (RecoveryAborted) and never begin restoration.
+        assert_eq!(failure.code, ErrorCode::RecoveryAborted);
+        assert_eq!(failure.code.info().code, "OPM-R0003");
+        assert!(failure.critical);
+        assert!(!failure.rollback_restored);
+        assert!(recovery_events.is_empty());
+
+        let ctx = seen_ctx.unwrap();
+        assert_eq!(ctx.previous_sha256, original_hash);
+        assert_eq!(failure.backup_path.as_ref(), Some(&ctx.backup_path));
+
+        // Original verified backup must remain intact and unchanged.
+        assert!(ctx.backup_path.is_file());
+        assert_eq!(fs::read(&ctx.backup_path).unwrap(), original_bytes);
+        assert_eq!(sha256_file(&ctx.backup_path).unwrap(), original_hash);
+
+        // Failed replacement must remain at installed path.
+        assert_eq!(fs::read(&installed).unwrap(), failed_bytes);
+
+        // Exact backup path and manual restore command must be provided.
+        let restore_cmd = failure.manual_restore_command.as_deref().unwrap();
+        assert!(restore_cmd.contains(&ctx.backup_path.display().to_string()));
+        assert!(restore_cmd.contains(&installed.display().to_string()));
+        assert!(
+            failure
+                .recovery
+                .as_deref()
+                .unwrap()
+                .contains(&ctx.backup_path.display().to_string())
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn self_update_version_matrix_and_release_transition() {
+        let matrix = [
+            ("0.1.0", "0.1.1", AuditStatus::UpdateAvailable),
+            ("0.1.1", "0.1.0", AuditStatus::InstalledVersionNewer),
+            ("0.1.1", "0.1.12", AuditStatus::UpdateAvailable),
+            ("0.1.12", "0.1.11", AuditStatus::InstalledVersionNewer),
+            ("0.1.12", "0.1.13", AuditStatus::UpdateAvailable),
+            ("0.1.13", "0.1.12", AuditStatus::InstalledVersionNewer),
+            ("0.1.12", "0.1.12", AuditStatus::UpToDate),
+            ("0.1.12", "0.2.0", AuditStatus::UpdateAvailable),
+            // Transition around published v0.1.12
+            ("0.1.11", "0.1.12", AuditStatus::UpdateAvailable),
+            // Multi-digit & prerelease & leading v
+            ("0.9.9", "0.10.0", AuditStatus::UpdateAvailable),
+            ("0.1.12-rc.1", "0.1.12", AuditStatus::UpdateAvailable),
+            ("v0.1.13", "v0.1.12", AuditStatus::InstalledVersionNewer),
+        ];
+
+        let sha = "a".repeat(64);
+        for (installed, upstream, expected) in matrix {
+            let clean_up = crate::audit::normalize_version_str(upstream);
+            let asset_name = format!("opm-{clean_up}-android-aarch64.tar.gz");
+            let assets = vec![sample_asset(
+                &asset_name,
+                4_194_304,
+                Some(&format!("sha256:{sha}")),
+            )];
+            let source = MockUpdateSource {
+                release: Ok(Some(sample_release(upstream, "", assets))),
+                text_assets: HashMap::new(),
+            };
+            let plan = check_for_update_for_platform(&source, installed, "android", "aarch64");
+            assert_eq!(
+                plan.status, expected,
+                "installed={installed} upstream={upstream}"
+            );
+            // Artifact metadata & checksum MUST remain populated even when ahead of release.
+            assert_eq!(plan.asset.as_ref().unwrap().size, 4_194_304);
+            assert_eq!(plan.checksum_sha256.as_deref(), Some(sha.as_str()));
+        }
+
+        // Missing release tag and invalid versions fail safely as CheckFailed.
+        for bad in ["", "   ", "vv0.1.12", "not-a-version"] {
+            let source = MockUpdateSource {
+                release: Ok(Some(sample_release(bad, "", Vec::new()))),
+                text_assets: HashMap::new(),
+            };
+            let plan = check_for_update_for_platform(&source, "0.1.12", "android", "aarch64");
+            assert_eq!(plan.status, AuditStatus::CheckFailed);
+            assert!(plan.error.is_some());
+        }
+    }
+
+    #[test]
+    fn parse_checksum_file_rejects_conflicting_duplicate_entries() {
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let asset = "opm-0.1.12-android-aarch64.tar.gz";
+
+        let conflicting = format!("{h1}  {asset}\n{h2}  {asset}\n");
+        let err = parse_checksum_file(&conflicting, asset).unwrap_err();
+        assert!(err.contains("Conflicting"));
+
+        let identical = format!("{h1}  {asset}\n{h1} *{asset}\n");
+        assert_eq!(parse_checksum_file(&identical, asset).unwrap(), h1);
+    }
+
+    #[test]
+    fn rollback_reports_accurate_message_when_restored_checksum_fails() {
+        let dir = temp_dir("rollback-bad-hash");
+        let installed = dir.join("opm");
+        let candidate = dir.join("candidate-opm");
+        let backup = dir.join(format!(".opm.{}.backup", std::process::id()));
+
+        fs::write(&installed, b"original-working-opm").unwrap();
+        fs::write(&candidate, b"broken-new-opm").unwrap();
+        ensure_executable_permissions(&installed).unwrap();
+        let candidate_hash = sha256_file(&candidate).unwrap();
+
+        let failure = replace_executable_safely_detailed_with_recovery(
+            &installed,
+            &candidate,
+            &candidate_hash,
+            |_| {
+                // Corrupt backup after staging so rename succeeds but restored hash mismatches.
+                fs::write(&backup, b"corrupted-backup-bytes").unwrap();
+                Err("simulated verify failure".into())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert_eq!(failure.code, ErrorCode::RollbackFailed);
+        assert!(!failure.rollback_restored);
+        // Backup was renamed onto installed, so backup_path MUST be None.
+        assert!(failure.backup_path.is_none());
+        assert!(failure.manual_restore_command.is_none());
+        assert!(
+            failure
+                .recovery
+                .as_deref()
+                .unwrap()
+                .contains("did not match")
         );
 
         let _ = fs::remove_dir_all(dir);

@@ -763,7 +763,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opm"
-version = "0.1.0"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "opm-config"
-version = "0.1.0"
+version = "0.1.12"
 dependencies = [
  "serde",
  "toml",
@@ -781,9 +781,10 @@ dependencies = [
 
 [[package]]
 name = "opm-core"
-version = "0.1.0"
+version = "0.1.12"
 dependencies = [
  "flate2",
+ "opm-config",
  "reqwest",
  "rusqlite",
  "semver",

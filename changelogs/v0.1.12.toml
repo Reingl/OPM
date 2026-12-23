@@ -1,0 +1,38 @@
+format_version = 1
+package = "opm"
+version = "0.1.12"
+summary = "Feature, package-management, and stability update."
+
+[changes]
+features = [
+    "Add GitHub repository analysis to assess software installability and repository suitability.",
+    "Add repository maintenance and archive-status assessment.",
+    "Add package upgrades with backup and rollback.",
+    "Add detailed information for installed packages.",
+    "Add SHA-256 integrity verification for installed packages.",
+]
+
+fixes = [
+    "Keep completed download progress visible in the installation panel.",
+    "Report download progress as 100% when installation completes, including very fast downloads.",
+]
+
+improvements = [
+    "Expand terminal installation and operation feedback.",
+    "Add the --no-audio option to disable audio cues.",
+    "Add the --reduced-motion option to disable terminal animations and transitions.",
+    "Generate GitHub release descriptions from the validated TOML changelog.",
+    "Use consistent Markdown release notes for OPM and package releases.",
+    "Omit empty changelog categories from generated Markdown.",
+]
+
+breaking_changes = []
+security = [
+    "Add SHA-256 receipt verification for installed packages.",
+]
+deprecated = []
+removed = []
+other = [
+    "The TOML changelog remains the single source of truth for release notes.",
+    "This release targets Android AArch64.",
+]

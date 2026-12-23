@@ -62,6 +62,24 @@ pub struct AuditReport {
     pub error: Option<String>,
 }
 
+/// Normalize a version string by trimming whitespace and stripping at most one leading `v`/`V`.
+pub fn normalize_version_str(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+    {
+        rest
+    } else {
+        trimmed
+    }
+}
+
+/// Parse a semantic version string, allowing a single optional leading `v`/`V`.
+pub fn parse_semver(raw: &str) -> Result<Version, semver::Error> {
+    Version::parse(normalize_version_str(raw))
+}
+
 /// Compare an installed version against a release-provider result.
 ///
 /// `Err` means the provider could not be reached or queried.
@@ -71,7 +89,7 @@ pub fn audit_package(
     installed_version: &str,
     upstream: Result<Option<UpstreamRelease>, String>,
 ) -> Result<AuditReport, String> {
-    let installed = Version::parse(installed_version)
+    let installed = parse_semver(installed_version)
         .map_err(|error| format!("Invalid installed version: {error}"))?;
 
     let package_name = package_name.into();
@@ -98,7 +116,7 @@ pub fn audit_package(
         }),
 
         Ok(Some(release)) => {
-            let latest = Version::parse(&release.version)
+            let latest = parse_semver(&release.version)
                 .map_err(|error| format!("Invalid upstream version: {error}"))?;
 
             let status = match latest.cmp(&installed) {
@@ -328,5 +346,54 @@ mod tests {
         assert!(changes.features.is_empty());
         assert!(changes.fixes.is_empty());
         assert!(changes.other.is_empty());
+    }
+
+    #[test]
+    fn verifies_complete_version_ordering_matrix() {
+        let cases = [
+            ("0.1.0", "0.1.1", AuditStatus::UpdateAvailable),
+            ("0.1.1", "0.1.0", AuditStatus::InstalledVersionNewer),
+            ("0.1.1", "0.1.12", AuditStatus::UpdateAvailable),
+            ("0.1.12", "0.1.11", AuditStatus::InstalledVersionNewer),
+            ("0.1.12", "0.1.13", AuditStatus::UpdateAvailable),
+            ("0.1.13", "0.1.12", AuditStatus::InstalledVersionNewer),
+            ("0.1.12", "0.1.12", AuditStatus::UpToDate),
+            ("0.1.12", "0.2.0", AuditStatus::UpdateAvailable),
+            // Multi-digit components (must NOT use lexicographical comparison)
+            ("0.9.9", "0.10.0", AuditStatus::UpdateAvailable),
+            ("1.2.10", "1.2.9", AuditStatus::InstalledVersionNewer),
+            // Prerelease ordering
+            (
+                "0.1.12-alpha.1",
+                "0.1.12-beta.1",
+                AuditStatus::UpdateAvailable,
+            ),
+            ("0.1.12-beta.1", "0.1.12", AuditStatus::UpdateAvailable),
+            ("0.1.12", "0.1.12-rc.1", AuditStatus::InstalledVersionNewer),
+            // Leading v / V normalization
+            ("v0.1.11", "v0.1.12", AuditStatus::UpdateAvailable),
+            ("V0.1.12", "0.1.12", AuditStatus::UpToDate),
+            ("v0.1.13", "v0.1.12", AuditStatus::InstalledVersionNewer),
+        ];
+
+        for (installed, upstream, expected) in cases {
+            let report = audit_package("opm", installed, Ok(Some(release(upstream)))).unwrap();
+            assert_eq!(
+                report.status, expected,
+                "installed={installed} upstream={upstream}"
+            );
+        }
+
+        // Invalid & malformed versions must be rejected.
+        for bad in ["", "   ", "vv0.1.12", "release-1", "0.1", "1.2.3.4"] {
+            assert!(
+                audit_package("opm", bad, Ok(Some(release("0.1.12")))).is_err(),
+                "Expected invalid installed version: {bad:?}"
+            );
+            assert!(
+                audit_package("opm", "0.1.12", Ok(Some(release(bad)))).is_err(),
+                "Expected invalid upstream version: {bad:?}"
+            );
+        }
     }
 }

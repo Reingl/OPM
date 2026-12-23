@@ -1,6 +1,10 @@
+mod audio;
+mod icons;
 mod operations;
 mod platform;
+mod startup;
 mod terminal;
+mod tui;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -20,6 +24,14 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Disable audio cues for this invocation
+    #[arg(long, global = true)]
+    no_audio: bool,
+
+    /// Disable terminal animations and transitions for this invocation
+    #[arg(long, global = true)]
+    reduced_motion: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -31,6 +43,12 @@ enum Commands {
 
     /// Validate a package manifest
     Validate { manifest: PathBuf },
+
+    /// Analyze any GitHub repository for installability, maintenance, and security
+    Analyze {
+        /// GitHub OWNER/REPOSITORY or https://github.com/OWNER/REPOSITORY URL
+        repository: String,
+    },
 
     /// Validate a package before publishing
     Publish {
@@ -81,10 +99,30 @@ enum Commands {
         repository: String,
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Upgrade an already-installed package with backup and rollback
+        #[arg(long)]
+        upgrade: bool,
+        /// Analyze repository before attempting installation
+        #[arg(long)]
+        analyze: bool,
     },
 
     /// List installed packages
     List {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Display detailed metadata for an installed package
+    Info {
+        name: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Verify integrity of an installed package against its SHA-256 receipt
+    Verify {
+        name: String,
         #[arg(long)]
         root: Option<PathBuf>,
     },
@@ -124,6 +162,68 @@ enum Commands {
         /// Build and install OPM from a local source checkout
         #[arg(long)]
         source: Option<PathBuf>,
+    },
+
+    /// Manage native system packages via the host package manager (pkg, apt, pacman, dnf, apk, custom)
+    Sys {
+        #[command(subcommand)]
+        command: Option<SysCommands>,
+    },
+
+    /// Launch the interactive OPM Terminal User Interface (TUI)
+    Tui {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SysCommands {
+    /// Search native system repositories
+    Search { package: String },
+
+    /// Show native package information
+    Info { package: String },
+
+    /// Install a native system package
+    Install {
+        package: String,
+        /// Proceed without interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Remove a native system package
+    Remove {
+        package: String,
+        /// Proceed without interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Update native package repository metadata
+    Update {
+        /// Proceed without interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Upgrade installed native system packages
+    Upgrade {
+        /// Proceed without interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List installed native system packages
+    List,
+
+    /// Clean native package manager cache
+    Clean {
+        /// Proceed without interactive confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -281,14 +381,15 @@ fn run_release(
                 path: archive.checksum_path.clone(),
             },
             opm_core::providers::github::ReleaseAsset {
-                path: changelog_path,
+                path: changelog_path.clone(),
             },
         ];
 
         let tag = format!("v{version}");
         let title = format!("OPM {version}");
+        let changelog_markdown = render_changelog_markdown(&changelog_path)?;
         let body = format!(
-            "OPM {version} release for {operating_system}-{architecture}.\n\nSHA-256: {}\n\nThe release changelog is attached.",
+            "{changelog_markdown}\n\n## Build Artifact\n\nTarget: `{operating_system}-{architecture}`\n\nSHA-256: `{}`",
             archive.sha256
         );
 
@@ -313,16 +414,38 @@ fn run_release(
 }
 
 fn load_config(path: Option<PathBuf>) -> Result<OpmConfig> {
-    let Some(path) = path else {
-        return Ok(OpmConfig::default());
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let Some(home) = std::env::var_os("HOME") else {
+                return Ok(OpmConfig::default());
+            };
+
+            let default_path = PathBuf::from(home)
+                .join(".config")
+                .join("OPM")
+                .join("config.toml");
+
+            if !default_path.exists() {
+                return Ok(OpmConfig::default());
+            }
+
+            default_path
+        }
     };
 
     let content = fs::read_to_string(&path)
         .with_context(|| format!("Cannot read configuration: {}", path.display()))?;
 
-    OpmConfig::parse(&content)
+    let (config, warnings) = OpmConfig::parse_with_warnings(&content)
         .map_err(anyhow::Error::msg)
-        .context("Invalid OPM configuration")
+        .context("Invalid OPM configuration")?;
+
+    for warning in warnings {
+        eprintln!("Config warning: {warning}");
+    }
+
+    Ok(config)
 }
 
 fn validate_publish_files(
@@ -356,6 +479,17 @@ fn validate_publish_files(
         manifest.package.name.clone(),
         manifest.package.version.clone(),
     ))
+}
+
+fn render_changelog_markdown(path: &PathBuf) -> Result<String> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Cannot read changelog: {}", path.display()))?;
+
+    let changelog = opm_core::changelog::PackageChangelog::from_toml(&content)
+        .map_err(anyhow::Error::msg)
+        .context("Cannot render invalid changelog")?;
+
+    Ok(changelog.to_markdown())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,23 +604,67 @@ fn self_update_from_source(source: PathBuf, yes: bool) -> Result<()> {
         .trim()
         .to_string();
 
+    let candidate_ver = opm_core::audit::parse_semver(&expected_version)
+        .map_err(|e| anyhow::anyhow!("Invalid candidate version '{expected_version}': {e}"))?;
+    let installed_ver = opm_core::audit::parse_semver(env!("CARGO_PKG_VERSION"))
+        .map_err(|e| anyhow::anyhow!("Invalid installed version: {e}"))?;
+    if candidate_ver < installed_ver {
+        bail!(
+            "Refusing to downgrade installed OPM v{installed_ver} to older source build v{candidate_ver}."
+        );
+    }
+
     let started = std::time::Instant::now();
-    let replacement = opm_core::self_update::replace_executable_safely(
+    let replacement = opm_core::self_update::replace_executable_safely_with_cancellation(
         &installed,
         &candidate,
         &candidate_hash,
         |path| {
             opm_core::self_update::verify_executable_version(path, &expected_version).map(|_| ())
         },
+        terminal::run_recovery_cancellation_gate,
+        |event| match event {
+            opm_core::self_update::RecoveryEvent::Started => terminal::show_recovery_progress(),
+            opm_core::self_update::RecoveryEvent::Succeeded => {
+                terminal::finish_recovery_success_transition()
+            }
+            opm_core::self_update::RecoveryEvent::Failed => terminal::close_recovery_progress(),
+        },
     )
-    .map_err(|error| {
-        if error.contains("restored cleanly") {
+    .map_err(|failure| {
+        if failure.rollback_restored {
             eprintln!(
                 "{}",
                 opm_core::personality::line(opm_core::personality::Event::SelfUpdateRollback)
             );
         }
-        anyhow::Error::msg(error)
+        if failure.critical {
+            let recovery = failure
+                .recovery
+                .as_deref()
+                .unwrap_or("Manual recovery may be required.");
+            if matches!(
+                failure.code,
+                opm_core::error::ErrorCode::RollbackFailed
+                    | opm_core::error::ErrorCode::RecoveryAborted
+            ) && !failure.rollback_restored
+            {
+                terminal::show_recovery_failure(
+                    failure.code,
+                    "SELF-UPDATE",
+                    &failure.message,
+                    recovery,
+                );
+            } else {
+                terminal::show_critical_failure(
+                    failure.code,
+                    "SELF-UPDATE",
+                    &failure.message,
+                    recovery,
+                );
+            }
+        }
+        anyhow::Error::msg(failure.message)
     })?;
 
     let caps = terminal::TerminalCaps::detect_stdout();
@@ -621,8 +799,9 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
     use opm_core::personality::{DownloadResult, Event, download_reaction, line};
     use opm_core::providers::github::download_release_asset_with_stage;
     use opm_core::self_update::{
-        DEFAULT_OPM_OWNER, DEFAULT_OPM_REPOSITORY, StagingDir, ensure_executable_permissions,
-        extract_binary_from_tar_gz, replace_executable_safely, resolve_expected_sha256,
+        DEFAULT_OPM_OWNER, DEFAULT_OPM_REPOSITORY, RecoveryEvent, StagingDir,
+        ensure_executable_permissions, extract_binary_from_tar_gz,
+        replace_executable_safely_with_cancellation, resolve_expected_sha256,
         verify_executable_version,
     };
     use std::time::Instant;
@@ -646,6 +825,7 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
         &mut stdout,
         |plan, asset, available_version| {
             let started = Instant::now();
+            let _op_ambience = audio::OperationAmbienceGuard::start();
 
             let checksum_spinner = terminal::Spinner::start("Resolving release SHA-256 checksum");
             let expected_sha256 =
@@ -763,17 +943,51 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
 
             let swap_spinner =
                 terminal::Spinner::start("Replacing executable safely (with backup)");
-            let swap_result =
-                replace_executable_safely(&installed, &candidate_path, &candidate_hash, |path| {
-                    verify_executable_version(path, available_version).map(|_| ())
-                });
+            let swap_result = replace_executable_safely_with_cancellation(
+                &installed,
+                &candidate_path,
+                &candidate_hash,
+                |path| verify_executable_version(path, available_version).map(|_| ()),
+                terminal::run_recovery_cancellation_gate,
+                |event| match event {
+                    RecoveryEvent::Started => terminal::show_recovery_progress(),
+                    RecoveryEvent::Succeeded => terminal::finish_recovery_success_transition(),
+                    RecoveryEvent::Failed => terminal::close_recovery_progress(),
+                },
+            );
             swap_spinner.finish(swap_result.is_ok());
 
-            let report = swap_result.map_err(|error| {
-                if error.contains("restored cleanly") {
+            let report = swap_result.map_err(|failure| {
+                if failure.rollback_restored {
                     eprintln!("{}", line(Event::SelfUpdateRollback));
                 }
-                anyhow::Error::msg(error)
+                if failure.critical {
+                    let recovery = failure
+                        .recovery
+                        .as_deref()
+                        .unwrap_or("Manual recovery may be required.");
+                    if matches!(
+                        failure.code,
+                        opm_core::error::ErrorCode::RollbackFailed
+                            | opm_core::error::ErrorCode::RecoveryAborted
+                    ) && !failure.rollback_restored
+                    {
+                        terminal::show_recovery_failure(
+                            failure.code,
+                            "SELF-UPDATE",
+                            &failure.message,
+                            recovery,
+                        );
+                    } else {
+                        terminal::show_critical_failure(
+                            failure.code,
+                            "SELF-UPDATE",
+                            &failure.message,
+                            recovery,
+                        );
+                    }
+                }
+                anyhow::Error::msg(failure.message)
             })?;
 
             if !report.backup_cleaned {
@@ -782,6 +996,7 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
                 );
             }
 
+            audio::completion();
             Ok((report.new_sha256, started.elapsed().as_secs_f64()))
         },
     )
@@ -835,9 +1050,103 @@ fn default_package_root() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    std::panic::set_hook(Box::new(|panic_info| {
+        audio::stop_all();
+        let mut detail = panic_info.to_string();
+
+        if let Some(location) = panic_info.location() {
+            detail.push_str(&format!(
+                "\nLocation: {}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            ));
+        }
+
+        terminal::show_critical_failure(
+            opm_core::error::ErrorCode::UnexpectedPanic,
+            "UNEXPECTED RUST PANIC",
+            &detail,
+            "OPM encountered an unexpected internal panic. Preserve the crash report for diagnosis.",
+        );
+    }));
+
     let cli = Cli::parse_from(expand_shortcuts());
 
-    let config = load_config(cli.config)?;
+    let config_override_path = cli.config.clone();
+    let mut config = load_config(cli.config)?;
+    if cli.no_audio {
+        config.audio.enabled = false;
+        audio::force_disable();
+    }
+    if cli.reduced_motion {
+        config.ui.reduced_motion = true;
+    }
+    terminal::configure_ui(config.ui.clone());
+    audio::configure(config.audio.clone());
+    let _preloaded_audio_assets = audio::preload_assets();
+
+    if let Ok(test) = std::env::var("OPM_TEST_AUDIO") {
+        if !audio::test_sound(&test) {
+            eprintln!(
+                "Unknown OPM_TEST_AUDIO value: {test}\nTry: all, tui-ambience, operation-ambience, nav, click, toggle, approved, unavailable, upload-successful, error-1, error-2, failure, invalid, missing, network, security, recovery, stage, completion, confirm, charging-chime"
+            );
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+
+    if std::env::var("OPM_TEST_RECOVERY_SCREEN").as_deref() == Ok("1") {
+        terminal::show_recovery_failure(
+            opm_core::error::ErrorCode::RecoveryFailed,
+            "VISUAL TEST // AUTOMATIC RECOVERY",
+            "The simulated recovery procedure could not restore the previous state.",
+            "SIMULATION ONLY: Preserve the original backup and inspect the diagnostic information before attempting manual recovery.",
+        );
+        return Ok(());
+    }
+
+    if std::env::var("OPM_TEST_CRITICAL_SCREEN").as_deref() == Ok("1") {
+        terminal::show_critical_failure(
+            opm_core::error::ErrorCode::RollbackFailed,
+            "VISUAL TEST // SELF-UPDATE ROLLBACK FAILURE",
+            "The replacement executable failed verification and automatic rollback could not restore the previous binary.",
+            "TEST BACKUP: /tmp/opm-visual-test-backup (simulation only; no file was created)",
+        );
+        return Ok(());
+    }
+
+    if std::env::var("OPM_TEST_RECOVERY_PROGRESS_SCREEN").as_deref() == Ok("1") {
+        terminal::show_recovery_progress();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        terminal::close_recovery_progress();
+        println!("RECOVERY TEST: BLUE SCREEN CLOSED");
+        return Ok(());
+    }
+
+    if std::env::var("OPM_TEST_SECURITY_WARNING").as_deref() == Ok("1") {
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout();
+        let approved = terminal::security_confirmation(
+            "Install repository build",
+            "Repository is archived and no longer maintained",
+            "It may contain unpatched vulnerabilities or unsafe build instructions.",
+            &mut stdin,
+            &mut stdout,
+        )
+        .context("Failed to read security confirmation")?;
+
+        println!(
+            "{}",
+            if approved {
+                "SECURITY TEST: APPROVED"
+            } else {
+                "SECURITY TEST: DECLINED"
+            }
+        );
+        return Ok(());
+    }
+
     let personality = platform::detect_personality(&config);
 
     match cli.command {
@@ -849,17 +1158,64 @@ fn main() -> Result<()> {
 
         Some(Commands::Validate { manifest }) => {
             let content = fs::read_to_string(&manifest)
+                .map_err(|e| {
+                    audio::missing();
+                    anyhow::Error::from(e)
+                })
                 .with_context(|| format!("Cannot read {}", manifest.display()))?;
 
-            let package = opm_core::parse_manifest(&content).context("Invalid manifest syntax")?;
+            let package = opm_core::parse_manifest(&content)
+                .map_err(|e| {
+                    audio::invalid();
+                    anyhow::Error::from(e)
+                })
+                .context("Invalid manifest syntax")?;
 
-            package.validate().map_err(anyhow::Error::msg)?;
+            package.validate().map_err(|e| {
+                audio::invalid();
+                anyhow::Error::msg(e)
+            })?;
 
             println!("Package manifest is valid.");
             println!("Name: {}", package.package.name);
             println!("Version: {}", package.package.version);
             println!("Compatible with host: {}", package.supports_host());
             println!("Dependencies: {}", package.dependencies.len());
+        }
+
+        Some(Commands::Analyze { repository }) => {
+            use opm_core::providers::github::GitHubRepositoryInspector;
+            use opm_core::repo_analysis::{
+                GitHubRepoSpec, RepositoryInspector, analyze_repository,
+            };
+
+            let spec = GitHubRepoSpec::parse(&repository).map_err(|e| {
+                audio::invalid();
+                anyhow::Error::msg(e)
+            })?;
+            let caps = terminal::TerminalCaps::detect_stdout();
+            let spinner = terminal::Spinner::start(&format!("Analyzing {}", spec.full_name()));
+            let inspector = GitHubRepositoryInspector::new().map_err(anyhow::Error::msg)?;
+            let snapshot = {
+                let _op_ambience = audio::OperationAmbienceGuard::start();
+                inspector.inspect(&spec, opm_core::host_os(), opm_core::host_architecture())
+            };
+            spinner.finish(snapshot.is_ok());
+
+            let snapshot = snapshot.map_err(|e| {
+                audio::network_unavailable();
+                anyhow::Error::msg(e)
+            })?;
+            let analysis = analyze_repository(&snapshot);
+            println!("{}", terminal::render_repo_analysis(&analysis, &caps));
+
+            if analysis.security_status.is_blocked()
+                || analysis.security_status.requires_acknowledgement()
+            {
+                audio::security_warning();
+            } else {
+                audio::stage_complete();
+            }
         }
 
         Some(Commands::Publish {
@@ -947,8 +1303,9 @@ fn main() -> Result<()> {
 
                     let tag = format!("{name}-v{version}");
                     let title = format!("{name} {version}");
+                    let changelog_markdown = render_changelog_markdown(&changelog)?;
                     let body = format!(
-                        "OPM package release: {name} {version}\\n\\nSHA-256: {}\\n\\nThe package manifest and changelog are attached as release assets.",
+                        "{changelog_markdown}\n\n## Package Artifact\n\nSHA-256: `{}`\n\nThe package manifest and TOML changelog are attached as release assets.",
                         archive.sha256
                     );
 
@@ -1049,20 +1406,245 @@ fn main() -> Result<()> {
             run_release(check, changelog, output_dir, repository)?;
         }
 
-        Some(Commands::Install { repository, root }) => {
-            let root = root.unwrap_or_else(default_package_root);
-            opm_core::package_manager::install_github(&repository, &root)
-                .map_err(anyhow::Error::msg)?;
+        Some(Commands::Install {
+            repository,
+            root,
+            upgrade,
+            analyze,
+        }) => {
+            use opm_core::providers::github::GitHubRepositoryInspector;
+            use opm_core::repo_analysis::{
+                GitHubRepoSpec, InstallStrategy, RepositoryInspector, analyze_repository,
+            };
+
+            let spec = GitHubRepoSpec::parse(&repository).map_err(|e| {
+                audio::invalid();
+                anyhow::Error::msg(e)
+            })?;
+            let normalized_repo = spec.full_name();
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+
+            if analyze {
+                let caps = terminal::TerminalCaps::detect_stdout();
+                let spinner = terminal::Spinner::start(&format!("Analyzing {}", spec.full_name()));
+                let inspector = GitHubRepositoryInspector::new().map_err(anyhow::Error::msg)?;
+                let snapshot =
+                    inspector.inspect(&spec, opm_core::host_os(), opm_core::host_architecture());
+                spinner.finish(snapshot.is_ok());
+                let snapshot = snapshot.map_err(|e| {
+                    audio::network_unavailable();
+                    anyhow::Error::msg(e)
+                })?;
+                let analysis = analyze_repository(&snapshot);
+                println!("{}", terminal::render_repo_analysis(&analysis, &caps));
+
+                if analysis.security_status.is_blocked() {
+                    audio::security_warning();
+                    bail!("Installation blocked: {}", analysis.suitability_reason);
+                }
+
+                if !matches!(
+                    analysis.install_strategy,
+                    InstallStrategy::OpmNativeRelease { .. }
+                ) {
+                    bail!(
+                        "Cannot auto-install {}: {}",
+                        spec.full_name(),
+                        analysis.suitability_reason
+                    );
+                }
+
+                if analysis.requires_acknowledgement && config.install.confirm_warnings {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut stdout = std::io::stdout();
+                    let risk = analysis
+                        .warnings
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or(analysis.security_status.label());
+                    let approved = terminal::security_confirmation(
+                        &format!("Install {}", spec.full_name()),
+                        risk,
+                        "Proceed only if you understand and accept the reported maintenance/security status.",
+                        &mut stdin,
+                        &mut stdout,
+                    )?;
+                    if !approved {
+                        println!("Installation cancelled.");
+                        return Ok(());
+                    }
+                }
+            }
+
+            let mut panel =
+                terminal::InstallPanel::new(&normalized_repo, config.ui.adaptive_progress_color);
+
+            let options = opm_core::package_manager::InstallOptions { upgrade };
+            let result = opm_core::package_manager::install_github_with_options(
+                &normalized_repo,
+                &root,
+                &options,
+                |event| panel.update(event),
+            );
+
+            match result {
+                Ok(()) => panel.finish_success(),
+                Err(error) => {
+                    if error.critical {
+                        panel.finish_critical_failure(
+                            error.code,
+                            &error.message,
+                            error.recovery.as_deref().unwrap_or(
+                                "Rollback could not be confirmed. Inspect the installation root before retrying."
+                            ),
+                        );
+                    } else if matches!(
+                        error.code,
+                        opm_core::error::ErrorCode::InvalidManifest
+                            | opm_core::error::ErrorCode::PackageNotFound
+                    ) && !analyze
+                    {
+                        panel.finish_failure(&error.message);
+                        // Automatically investigate ordinary GitHub repositories when no OPM release is present.
+                        eprintln!(
+                            "\nInvestigating {normalized_repo} as a general GitHub repository..."
+                        );
+                        if let Ok(inspector) = GitHubRepositoryInspector::new() {
+                            if let Ok(snapshot) = inspector.inspect(
+                                &spec,
+                                opm_core::host_os(),
+                                opm_core::host_architecture(),
+                            ) {
+                                let analysis = analyze_repository(&snapshot);
+                                let caps = terminal::TerminalCaps::detect_stdout();
+                                println!("{}", terminal::render_repo_analysis(&analysis, &caps));
+                            }
+                        }
+                    } else {
+                        panel.finish_failure(&error.message);
+                    }
+                    return Err(anyhow::Error::msg(error.message));
+                }
+            }
         }
 
         Some(Commands::List { root }) => {
-            let root = root.unwrap_or_else(default_package_root);
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
             opm_core::package_manager::list_installed(&root).map_err(anyhow::Error::msg)?;
         }
 
+        Some(Commands::Info { name, root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let info = opm_core::package_manager::package_info(&name, &root).map_err(|e| {
+                audio::missing();
+                anyhow::Error::msg(e)
+            })?;
+            println!("Package: {}", info.record.name);
+            println!("Version: {}", info.record.version);
+            println!("Source: {}", info.record.source);
+            if let Some(src_ref) = &info.record.source_reference {
+                println!("Reference: {src_ref}");
+            }
+            if let Some(asset) = &info.record.release_asset {
+                println!("Asset: {asset}");
+            }
+            if let Some(sha) = &info.record.sha256 {
+                println!("SHA-256: {sha}");
+            }
+            println!("Installed at: {}", info.record.installed_at);
+            println!(
+                "Receipt: {}",
+                if info.receipt_present {
+                    "present"
+                } else {
+                    "missing"
+                }
+            );
+            println!("Owned files: {}", info.owned_files.len());
+            if !info.dependencies.is_empty() {
+                println!("Dependencies:");
+                for (dep, req, kind) in &info.dependencies {
+                    println!("  - {dep} ({req}, {kind})");
+                }
+            }
+            if !info.required_by.is_empty() {
+                println!("Required by: {}", info.required_by.join(", "));
+            }
+        }
+
+        Some(Commands::Verify { name, root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let report =
+                opm_core::package_manager::verify_installed(&name, &root).map_err(|e| {
+                    audio::missing();
+                    anyhow::Error::msg(e)
+                })?;
+            println!(
+                "Package: {} {} (checked {} file(s), {} OK, receipt: {})",
+                report.name,
+                report.version,
+                report.checked_files,
+                report.ok_files,
+                if report.receipt_present {
+                    "present"
+                } else {
+                    "missing"
+                }
+            );
+            if !report.missing_files.is_empty() {
+                println!("Missing files: {}", report.missing_files.join(", "));
+            }
+            if !report.modified_files.is_empty() {
+                println!("Modified files: {}", report.modified_files.join(", "));
+            }
+            if !report.symlink_violations.is_empty() {
+                println!(
+                    "Unexpected symlinks: {}",
+                    report.symlink_violations.join(", ")
+                );
+            }
+            if !report.is_ok() {
+                audio::failure();
+                bail!("Verification failed for {name}.");
+            }
+            println!("Verification passed.");
+            audio::stage_complete();
+        }
+
         Some(Commands::Remove { name, root }) => {
-            let root = root.unwrap_or_else(default_package_root);
-            opm_core::package_manager::remove_package(&name, &root).map_err(anyhow::Error::msg)?;
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let mut panel = terminal::UninstallPanel::new(&name);
+
+            let result =
+                opm_core::package_manager::remove_package_with_progress(&name, &root, |event| {
+                    panel.update(event)
+                });
+
+            match result {
+                Ok(summary) => {
+                    panel.finish_success();
+                    if !summary.cleanup_candidates.is_empty() {
+                        println!(
+                            "Unused automatic dependencies you may remove: {}",
+                            summary.cleanup_candidates.join(", ")
+                        );
+                    }
+                }
+                Err(error) => {
+                    panel.finish_failure(&error);
+                    return Err(anyhow::Error::msg(error));
+                }
+            }
         }
 
         Some(Commands::Download {
@@ -1241,17 +1823,173 @@ fn main() -> Result<()> {
             }
         }
 
+        Some(Commands::Sys { command }) => {
+            run_sys_command(command, &config)?;
+        }
+
+        Some(Commands::Tui { root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let cfg_path = tui::default_config_path(config_override_path.as_deref());
+            tui::run_tui(config, cfg_path, root, cli.no_audio)?;
+        }
+
         None => {
-            println!("OPM - Open Package Manager");
-            println!("Version: {}", env!("CARGO_PKG_VERSION"));
+            let caps = terminal::TerminalCaps::detect_stdout();
+            println!(
+                "{}",
+                startup::render_cli_banner(env!("CARGO_PKG_VERSION"), "", &caps)
+            );
             println!("Personality: {}", personality);
             println!("Interface: {}", config.interface.default_mode);
             println!();
-            println!("Try 'opm --help' to see available commands.");
+            println!("Try 'opm --help', 'opm sys', or 'opm tui'.");
         }
     }
 
     Ok(())
+}
+
+fn run_sys_command(command: Option<SysCommands>, config: &OpmConfig) -> Result<()> {
+    use opm_core::sys_pm::{
+        RealCommandRunner, SysErrorKind, SystemEnvironment, SystemOperation, build_execution_plan,
+        detect_backend, execute_plan,
+    };
+
+    let caps = terminal::TerminalCaps::detect_stdout();
+    let env = SystemEnvironment::detect_live();
+    let detected = detect_backend(&env, &config.sys);
+
+    let Some(cmd) = command else {
+        println!(
+            "{}",
+            terminal::render_sys_status(
+                &env,
+                detected.as_ref(),
+                &config.sys.backend,
+                &config.sys.privilege_helper,
+                &caps
+            )
+        );
+        if let Err(err) = detected {
+            audio::missing();
+            bail!("{}", err);
+        }
+        return Ok(());
+    };
+
+    let backend = detected.map_err(|err| {
+        audio::missing();
+        anyhow::Error::msg(err.to_string())
+    })?;
+
+    let (op, package, yes) = match cmd {
+        SysCommands::Search { package } => (SystemOperation::Search, Some(package), true),
+        SysCommands::Info { package } => (SystemOperation::Info, Some(package), true),
+        SysCommands::Install { package, yes } => (SystemOperation::Install, Some(package), yes),
+        SysCommands::Remove { package, yes } => (SystemOperation::Remove, Some(package), yes),
+        SysCommands::Update { yes } => (SystemOperation::Update, None, yes),
+        SysCommands::Upgrade { yes } => (SystemOperation::Upgrade, None, yes),
+        SysCommands::List => (SystemOperation::List, None, true),
+        SysCommands::Clean { yes } => (SystemOperation::Clean, None, yes),
+    };
+
+    let plan = build_execution_plan(backend, op, package.as_deref(), &env, &config.sys).map_err(
+        |err| {
+            match err.kind {
+                SysErrorKind::InvalidPackageName => audio::invalid(),
+                SysErrorKind::PrivilegeEscalationMissing => audio::security_warning(),
+                _ => audio::failure(),
+            }
+            anyhow::Error::msg(err.to_string())
+        },
+    )?;
+
+    if op.is_mutating() {
+        println!("{}", terminal::render_sys_plan(&plan, &caps));
+
+        if !yes {
+            let mut stdin = std::io::stdin().lock();
+            let mut stdout = std::io::stdout();
+            let approved = if plan.destructive || plan.needs_privileges {
+                let risk = if plan.destructive {
+                    format!(
+                        "Will modify or remove native system packages/cache via {}.",
+                        plan.backend.kind.display_name()
+                    )
+                } else {
+                    format!(
+                        "Requests elevated privileges to run `{}`.",
+                        plan.display_command()
+                    )
+                };
+                terminal::security_confirmation(
+                    &format!("opm sys {}", op.label()),
+                    &risk,
+                    "Changes are executed directly by the host's native package manager.",
+                    &mut stdin,
+                    &mut stdout,
+                )
+                .context("Failed to read confirmation input")?
+            } else {
+                terminal::prompt_confirmation(
+                    "\nProceed with native system operation? [Y/n] ",
+                    true,
+                    &mut stdin,
+                    &mut stdout,
+                )
+                .context("Failed to read confirmation input")?
+            };
+
+            if !approved {
+                println!("Operation cancelled.");
+                return Ok(());
+            }
+        }
+    }
+
+    let runner = RealCommandRunner;
+    let exec_result = if op.is_mutating() {
+        let _op_ambience = audio::OperationAmbienceGuard::start();
+        execute_plan(&plan, &runner)
+    } else {
+        execute_plan(&plan, &runner)
+    };
+    match exec_result {
+        Ok(res) => {
+            if op.is_read_only() {
+                if !res.stdout.is_empty() {
+                    print!("{}", res.stdout);
+                }
+                if !res.stderr.is_empty() {
+                    eprint!("{}", res.stderr);
+                }
+            }
+            if op.is_mutating() {
+                audio::stage_complete();
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(native) = &err.native_output {
+                if op.is_read_only() {
+                    eprintln!("{native}");
+                }
+            }
+            match err.kind {
+                SysErrorKind::MissingPackage | SysErrorKind::MissingRepository => audio::missing(),
+                SysErrorKind::NetworkFailure => audio::network_unavailable(),
+                SysErrorKind::PermissionDenied | SysErrorKind::PrivilegeEscalationMissing => {
+                    audio::security_warning()
+                }
+                SysErrorKind::InvalidPackageName => audio::invalid(),
+                _ => audio::failure(),
+            }
+            eprintln!("{err}");
+            bail!("System package operation failed ({}).", err.kind.label());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1512,5 +2250,59 @@ other = []
         assert!(Cli::try_parse_from(["opm", "self-update", "--yes"]).is_ok());
         assert!(Cli::try_parse_from(["opm", "self-update", "--changelog"]).is_ok());
         assert!(Cli::try_parse_from(["opm", "self-update", "--check", "--yes"]).is_err());
+        assert!(Cli::try_parse_from(["opm", "sys"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "search", "ripgrep"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "info", "curl"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "install", "jq", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "remove", "jq"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "update"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "upgrade"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "sys", "clean"]).is_ok());
+        assert!(Cli::try_parse_from(["opm", "tui"]).is_ok());
+    }
+
+    #[test]
+    fn yes_flag_never_downgrades_newer_installed_version() {
+        let source = fake_host_source("0.1.12", true);
+        let installed = Cell::new(false);
+        let mut prompt_out = Vec::new();
+
+        run_self_update_flow(
+            &source,
+            "0.1.13",
+            SelfUpdateMode::Yes,
+            &terminal::TerminalCaps::plain(62),
+            &mut Cursor::new("y\n"),
+            &mut prompt_out,
+            |_, _, _| {
+                installed.set(true);
+                Ok(("f".repeat(64), 0.1))
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !installed.get(),
+            "--yes must never downgrade a newer installed version"
+        );
+        assert!(prompt_out.is_empty());
+
+        // Also confirm v0.1.11 sees v0.1.12 as an update with --yes.
+        run_self_update_flow(
+            &source,
+            "0.1.11",
+            SelfUpdateMode::Yes,
+            &terminal::TerminalCaps::plain(62),
+            &mut Cursor::new(""),
+            &mut prompt_out,
+            |_, _, ver| {
+                assert_eq!(ver, "0.1.12");
+                installed.set(true);
+                Ok(("f".repeat(64), 0.1))
+            },
+        )
+        .unwrap();
+        assert!(installed.get());
     }
 }

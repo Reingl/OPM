@@ -390,151 +390,404 @@ pub fn extract_package_archive(
     let mut owned_files = Vec::new();
     let mut total_size = 0u64;
 
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("Cannot read package archive: {e}"))?;
+    let result = (|| -> Result<Vec<crate::receipts::OwnedFile>, String> {
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("Cannot read package archive: {e}"))?;
 
-    for (index, entry_result) in entries.enumerate() {
-        if index >= MAX_ENTRIES {
-            return Err("Package archive contains too many entries".into());
-        }
+        for (index, entry_result) in entries.enumerate() {
+            if index >= MAX_ENTRIES {
+                return Err("Package archive contains too many entries".into());
+            }
 
-        let mut entry = entry_result.map_err(|e| format!("Invalid package archive entry: {e}"))?;
+            let mut entry =
+                entry_result.map_err(|e| format!("Invalid package archive entry: {e}"))?;
 
-        let path = entry
-            .path()
-            .map_err(|e| format!("Invalid archive path: {e}"))?
-            .into_owned();
+            let path = entry
+                .path()
+                .map_err(|e| format!("Invalid archive path: {e}"))?
+                .into_owned();
 
-        if path.as_os_str().is_empty()
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return Err(format!("Unsafe archive path: {}", path.display()));
-        }
+            if path.as_os_str().is_empty()
+                || path
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(format!("Unsafe archive path: {}", path.display()));
+            }
 
-        let relative = path
-            .to_str()
-            .ok_or("Package archive contains a non-UTF-8 path")?
-            .to_string();
+            let relative = path
+                .to_str()
+                .ok_or("Package archive contains a non-UTF-8 path")?
+                .to_string();
 
-        if !seen.insert(relative.clone()) {
-            return Err(format!("Duplicate archive entry: {relative}"));
-        }
+            if !seen.insert(relative.clone()) {
+                return Err(format!("Duplicate archive entry: {relative}"));
+            }
 
-        let destination = staging_dir.join(&path);
-        let entry_type = entry.header().entry_type();
+            let destination = staging_dir.join(&path);
+            let entry_type = entry.header().entry_type();
 
-        if entry_type == EntryType::Directory {
-            fs::create_dir_all(&destination)
-                .map_err(|e| format!("Cannot create directory: {e}"))?;
+            if entry_type == EntryType::Directory {
+                fs::create_dir_all(&destination)
+                    .map_err(|e| format!("Cannot create directory: {e}"))?;
 
-            directories.insert(relative);
-            continue;
-        }
+                directories.insert(relative);
+                continue;
+            }
 
-        if entry_type != EntryType::Regular {
-            return Err(format!("Unsupported archive entry type: {relative}"));
-        }
+            if entry_type != EntryType::Regular {
+                return Err(format!("Unsupported archive entry type: {relative}"));
+            }
 
-        let size = entry
-            .header()
-            .size()
-            .map_err(|e| format!("Invalid file size for {relative}: {e}"))?;
+            let size = entry
+                .header()
+                .size()
+                .map_err(|e| format!("Invalid file size for {relative}: {e}"))?;
 
-        total_size = total_size
-            .checked_add(size)
-            .ok_or("Package expanded size overflow")?;
+            total_size = total_size
+                .checked_add(size)
+                .ok_or("Package expanded size overflow")?;
 
-        if total_size > MAX_EXPANDED_SIZE {
-            return Err("Package exceeds the 1 GiB expanded-size limit".into());
-        }
+            if total_size > MAX_EXPANDED_SIZE {
+                return Err("Package exceeds the 1 GiB expanded-size limit".into());
+            }
 
-        let parent = destination.parent().ok_or("Invalid package destination")?;
+            let parent = destination.parent().ok_or("Invalid package destination")?;
 
-        let mut current = staging_dir.to_path_buf();
+            let mut current = staging_dir.to_path_buf();
 
-        if let Ok(parent_relative) = parent.strip_prefix(staging_dir) {
-            for component in parent_relative.components() {
-                if let Component::Normal(name) = component {
-                    current.push(name);
+            if let Ok(parent_relative) = parent.strip_prefix(staging_dir) {
+                for component in parent_relative.components() {
+                    if let Component::Normal(name) = component {
+                        current.push(name);
 
-                    fs::create_dir_all(&current)
-                        .map_err(|e| format!("Cannot create package directory: {e}"))?;
+                        fs::create_dir_all(&current)
+                            .map_err(|e| format!("Cannot create package directory: {e}"))?;
 
-                    let relative_dir = current
-                        .strip_prefix(staging_dir)
-                        .map_err(|_| "Package directory escaped staging root")?;
+                        let relative_dir = current
+                            .strip_prefix(staging_dir)
+                            .map_err(|_| "Package directory escaped staging root")?;
 
-                    if !relative_dir.as_os_str().is_empty() {
-                        directories.insert(
-                            relative_dir
-                                .to_str()
-                                .ok_or("Invalid package directory name")?
-                                .to_string(),
-                        );
+                        if !relative_dir.as_os_str().is_empty() {
+                            directories.insert(
+                                relative_dir
+                                    .to_str()
+                                    .ok_or("Invalid package directory name")?
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
+
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+                .map_err(|e| format!("Cannot create package file {relative}: {e}"))?;
+
+            let copied = std::io::copy(&mut entry, &mut output)
+                .map_err(|e| format!("Cannot extract {relative}: {e}"))?;
+
+            if copied != size {
+                return Err(format!("Incomplete package file: {relative}"));
+            }
+
+            output
+                .sync_all()
+                .map_err(|e| format!("Cannot sync package file {relative}: {e}"))?;
+
+            drop(output);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                let archive_mode = entry.header().mode().unwrap_or(0o644);
+                let mode = if archive_mode & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+
+                fs::set_permissions(&destination, fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("Cannot set permissions for {relative}: {e}"))?;
+            }
+
+            let sha256 = crate::receipts::sha256_file(&destination)?;
+
+            owned_files.push(crate::receipts::OwnedFile {
+                path: relative,
+                sha256: Some(sha256),
+                file_type: crate::receipts::OwnedFileType::File,
+            });
         }
 
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(|e| format!("Cannot create package file {relative}: {e}"))?;
-
-        let copied = std::io::copy(&mut entry, &mut output)
-            .map_err(|e| format!("Cannot extract {relative}: {e}"))?;
-
-        if copied != size {
-            return Err(format!("Incomplete package file: {relative}"));
+        for directory in directories {
+            owned_files.push(crate::receipts::OwnedFile {
+                path: directory,
+                sha256: None,
+                file_type: crate::receipts::OwnedFileType::Directory,
+            });
         }
 
-        output
-            .sync_all()
-            .map_err(|e| format!("Cannot sync package file {relative}: {e}"))?;
+        owned_files.sort_by(|a, b| a.path.cmp(&b.path));
 
-        drop(output);
+        if owned_files.is_empty() {
+            return Err("Package archive contains no files".into());
+        }
+
+        Ok(owned_files)
+    })();
+
+    if result.is_err() {
+        // Remove any partially extracted entries from the staging directory
+        // (which was verified empty on entry).
+        if let Ok(entries) = fs::read_dir(staging_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && !p.is_symlink() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "opm-extract-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_tar_gz<F>(path: &Path, f: F)
+    where
+        F: FnOnce(&mut Builder<GzEncoder<File>>),
+    {
+        let file = File::create(path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        f(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn extracts_valid_archive_with_hashes_and_permissions() {
+        let root = temp_dir("valid");
+        let payload = root.join("payload");
+        let dist = root.join("dist");
+        let staging = root.join("staging");
+        fs::create_dir_all(payload.join("bin")).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(payload.join("bin/tool"), b"#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(payload.join("bin/tool"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let archive =
+            build_package_archive(&payload, &dist, "tool", "1.0.0", "android", "aarch64").unwrap();
+        let owned = extract_package_archive(&archive.archive_path, &staging).unwrap();
+        assert!(
+            owned
+                .iter()
+                .any(|f| f.path == "bin/tool" && f.sha256.is_some())
+        );
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-
-            let archive_mode = entry.header().mode().unwrap_or(0o644);
-            let mode = if archive_mode & 0o111 != 0 {
-                0o755
-            } else {
-                0o644
-            };
-
-            fs::set_permissions(&destination, fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("Cannot set permissions for {relative}: {e}"))?;
+            let mode = fs::metadata(staging.join("bin/tool"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
         }
 
-        let sha256 = crate::receipts::sha256_file(&destination)?;
+        let _ = fs::remove_dir_all(root);
+    }
 
-        owned_files.push(crate::receipts::OwnedFile {
-            path: relative,
-            sha256: Some(sha256),
-            file_type: crate::receipts::OwnedFileType::File,
+    #[test]
+    fn rejects_non_empty_staging_directory() {
+        let root = temp_dir("non-empty");
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("existing"), b"data").unwrap();
+        let dummy = root.join("dummy.tar.gz");
+        write_tar_gz(&dummy, |_| {});
+
+        let err = extract_package_archive(&dummy, &staging).unwrap_err();
+        assert!(err.contains("must be empty"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_path_traversal_symlink_and_duplicate_entries() {
+        let root = temp_dir("unsafe");
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        // Path traversal
+        let traversal = root.join("traversal.tar.gz");
+        write_tar_gz(&traversal, |b| {
+            let mut h = Header::new_gnu();
+            let raw = b"../escape";
+            h.as_gnu_mut().unwrap().name[..raw.len()].copy_from_slice(raw);
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.get_mut().write_all(h.as_bytes()).unwrap();
         });
-    }
+        assert!(
+            extract_package_archive(&traversal, &staging)
+                .unwrap_err()
+                .contains("Unsafe archive path")
+        );
 
-    for directory in directories {
-        owned_files.push(crate::receipts::OwnedFile {
-            path: directory,
-            sha256: None,
-            file_type: crate::receipts::OwnedFileType::Directory,
+        // Symlink
+        let symlink = root.join("symlink.tar.gz");
+        write_tar_gz(&symlink, |b| {
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_cksum();
+            b.append_link(&mut h, "bin/evil", "/bin/sh").unwrap();
         });
+        assert!(
+            extract_package_archive(&symlink, &staging)
+                .unwrap_err()
+                .contains("Unsupported archive entry type")
+        );
+
+        // Duplicate entry
+        let dup = root.join("dup.tar.gz");
+        write_tar_gz(&dup, |b| {
+            for _ in 0..2 {
+                let mut h = Header::new_gnu();
+                h.set_entry_type(EntryType::Regular);
+                h.set_size(1);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, "bin/a", &b"x"[..]).unwrap();
+            }
+        });
+        assert!(
+            extract_package_archive(&dup, &staging)
+                .unwrap_err()
+                .contains("Duplicate archive entry")
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
-    owned_files.sort_by(|a, b| a.path.cmp(&b.path));
+    #[test]
+    fn rejects_empty_corrupt_conflicting_and_cleans_partial_staging() {
+        let root = temp_dir("corrupt");
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
 
-    if owned_files.is_empty() {
-        return Err("Package archive contains no files".into());
+        // Empty archive
+        let empty = root.join("empty.tar.gz");
+        write_tar_gz(&empty, |_| {});
+        assert!(
+            extract_package_archive(&empty, &staging)
+                .unwrap_err()
+                .contains("no files")
+        );
+
+        // Corrupt gzip archive
+        let corrupt = root.join("corrupt.tar.gz");
+        fs::write(&corrupt, b"not-a-gzip-file").unwrap();
+        assert!(extract_package_archive(&corrupt, &staging).is_err());
+
+        // Absolute path
+        let abs = root.join("abs.tar.gz");
+        write_tar_gz(&abs, |b| {
+            let mut h = Header::new_gnu();
+            let raw = b"/etc/passwd";
+            h.as_gnu_mut().unwrap().name[..raw.len()].copy_from_slice(raw);
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.get_mut().write_all(h.as_bytes()).unwrap();
+        });
+        assert!(
+            extract_package_archive(&abs, &staging)
+                .unwrap_err()
+                .contains("Unsafe archive path")
+        );
+
+        // Conflicting file types (directory followed by regular file with same name)
+        let conflict = root.join("conflict.tar.gz");
+        write_tar_gz(&conflict, |b| {
+            let mut d = Header::new_gnu();
+            d.set_entry_type(EntryType::Directory);
+            d.set_size(0);
+            d.set_mode(0o755);
+            d.set_cksum();
+            b.append_data(&mut d, "bin/item", io::empty()).unwrap();
+
+            let mut f = Header::new_gnu();
+            f.set_entry_type(EntryType::Regular);
+            f.set_size(1);
+            f.set_mode(0o644);
+            f.set_cksum();
+            b.append_data(&mut f, "bin/item", &b"x"[..]).unwrap();
+        });
+        assert!(extract_package_archive(&conflict, &staging).is_err());
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            0,
+            "Staging dir must be cleaned after partial extraction failure"
+        );
+
+        // Partial extraction failure (valid file followed by symlink) cleans staging
+        let partial = root.join("partial.tar.gz");
+        write_tar_gz(&partial, |b| {
+            let mut f = Header::new_gnu();
+            f.set_entry_type(EntryType::Regular);
+            f.set_size(4);
+            f.set_mode(0o755);
+            f.set_cksum();
+            b.append_data(&mut f, "bin/good", &b"data"[..]).unwrap();
+
+            let mut s = Header::new_gnu();
+            s.set_entry_type(EntryType::Symlink);
+            s.set_size(0);
+            s.set_mode(0o777);
+            s.set_cksum();
+            b.append_link(&mut s, "bin/bad", "/bin/sh").unwrap();
+        });
+        assert!(extract_package_archive(&partial, &staging).is_err());
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            0,
+            "Staging dir must be empty after symlink error midway"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
-
-    Ok(owned_files)
 }

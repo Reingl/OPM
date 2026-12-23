@@ -1,0 +1,52 @@
+format_version = 1
+package = "opm"
+version = "0.1.0"
+summary = "OPM's first functional package manager release, introducing real package installation, removal, verified distribution, persistent tracking, and self-updates."
+
+[changes]
+features = [
+    "Added real package installation from GitHub OWNER/REPOSITORY releases.",
+    "Added installed-package listing with versions and source repositories.",
+    "Added package removal using recorded file ownership.",
+    "Added persistent SQLite-based installation tracking.",
+    "Added isolated installation roots through the --root option.",
+    "Added package manifest validation and host compatibility checks.",
+    "Added reproducible package archive creation and platform-specific artifact naming.",
+    "Added SHA-256 checksum generation and verification.",
+    "Added GitHub release publishing and package distribution workflows.",
+    "Added OPM self-update discovery and semantic version comparison.",
+    "Added platform-specific self-update asset selection.",
+    "Added release changelog previews before updating.",
+    "Added verified self-update downloads and staged executable replacement.",
+    "Added backup and rollback handling for failed self-update replacements.",
+    "Added explicit confirmation and non-modifying update-check modes.",
+    "Added reusable package archive, package management, and self-update modules.",
+]
+fixes = [
+    "Hardened download redirect handling and trusted-host validation.",
+    "Improved archive extraction safety and path validation.",
+    "Improved recovery when executable replacement fails.",
+]
+improvements = [
+    "Expanded GitHub provider support for release metadata and publishing.",
+    "Added structured release changelog validation.",
+    "Added terminal progress indicators and operation feedback.",
+    "Improved CLI command descriptions and status reporting.",
+]
+breaking_changes = [
+    "Introduces the initial functional package-manager command interface.",
+]
+security = [
+    "Require SHA-256 verification before accepting package and self-update artifacts.",
+    "Restrict downloads to trusted GitHub asset hosts.",
+    "Validate archive paths before extraction.",
+    "Preserve the existing executable when self-update replacement fails.",
+]
+deprecated = []
+removed = []
+other = [
+    "Automatic dependency resolution and installation are not yet implemented.",
+    "Package upgrade and complete dependency lifecycle management remain future work.",
+    "The initial self-release workflow builds an artifact for the current host platform.",
+    "This release includes an Android AArch64 build artifact.",
+]

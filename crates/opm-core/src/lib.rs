@@ -1,4 +1,5 @@
 pub mod download_history;
+pub mod error;
 pub mod paths;
 use crate::lifecycle::LifecycleInfo;
 pub mod audit;
@@ -12,7 +13,9 @@ pub mod package_manager;
 pub mod personality;
 pub mod providers;
 pub mod receipts;
+pub mod repo_analysis;
 pub mod self_update;
+pub mod sys_pm;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::collections::BTreeMap;

@@ -1,27 +1,53 @@
+use crate::icons::Icon;
 use opm_core::audit::{AuditStatus, ReleaseChanges};
+use opm_core::error::ErrorCode;
+use opm_core::package_manager::{InstallProgress, UninstallProgress};
 use opm_core::personality;
-use opm_core::self_update::{ChangelogStatus, UpdatePlan, format_bytes, platform_display_name};
+use opm_core::repo_analysis::{InstallStrategy, RepositoryAnalysis, SecurityStatus};
+use opm_core::self_update::{
+    ChangelogStatus, RecoveryContext, RecoveryDecision, UpdatePlan, format_bytes,
+    platform_display_name,
+};
 use std::env;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::{Command, Output};
 use std::sync::{
-    Arc,
+    Arc, OnceLock, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BAR_WIDTH: usize = 32;
 const DEFAULT_BOX_WIDTH: usize = 62;
-const MIN_BOX_WIDTH: usize = 46;
+const MIN_BOX_WIDTH: usize = 38;
 const MAX_BOX_WIDTH: usize = 74;
 
-/// Detected terminal capabilities governing ANSI color, Unicode glyphs, and box width.
+static UI_CONFIG: OnceLock<RwLock<opm_config::UiConfig>> = OnceLock::new();
+
+pub fn configure_ui(config: opm_config::UiConfig) {
+    let slot = UI_CONFIG.get_or_init(|| RwLock::new(opm_config::UiConfig::default()));
+    if let Ok(mut current) = slot.write() {
+        *current = config;
+    }
+}
+
+fn ui_settings() -> opm_config::UiConfig {
+    UI_CONFIG
+        .get_or_init(|| RwLock::new(opm_config::UiConfig::default()))
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default()
+}
+
+/// Detected terminal capabilities governing ANSI color, Unicode glyphs, motion, and box width.
 #[derive(Debug, Clone, Copy)]
 pub struct TerminalCaps {
     pub is_tty: bool,
     pub color: bool,
     pub unicode: bool,
+    pub reduced_motion: bool,
     pub width: usize,
 }
 
@@ -35,13 +61,16 @@ impl TerminalCaps {
     }
 
     fn detect(is_tty: bool) -> Self {
+        let ui = ui_settings();
         let term = env::var("TERM").unwrap_or_default();
         let is_dumb = term.eq_ignore_ascii_case("dumb");
         let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let force_ascii =
-            env::var("OPM_ASCII").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let force_ascii = env::var("OPM_ASCII")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || ui.unicode == "never";
+        let force_unicode = ui.unicode == "always";
 
-        let color = is_tty && !is_dumb && !no_color;
+        let color = is_tty && !is_dumb && !no_color && ui.theme != "mono";
 
         let locale = env::var("LC_ALL")
             .or_else(|_| env::var("LC_CTYPE"))
@@ -54,8 +83,14 @@ impl TerminalCaps {
         let is_termux = env::var_os("TERMUX_VERSION").is_some()
             || env::var("PREFIX").is_ok_and(|p| p.contains("com.termux"));
 
-        let unicode =
-            !is_dumb && !force_ascii && (utf8_locale || is_termux || (is_tty && modern_term));
+        let unicode = !is_dumb
+            && !force_ascii
+            && (force_unicode || utf8_locale || is_termux || (is_tty && modern_term));
+
+        let env_reduced = env::var("OPM_REDUCED_MOTION")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let reduced_motion =
+            !is_tty || is_dumb || !ui.animation || ui.reduced_motion || env_reduced;
 
         let width = env::var("COLUMNS")
             .ok()
@@ -67,6 +102,7 @@ impl TerminalCaps {
             is_tty,
             color,
             unicode,
+            reduced_motion,
             width,
         }
     }
@@ -77,6 +113,7 @@ impl TerminalCaps {
             is_tty: false,
             color: false,
             unicode: false,
+            reduced_motion: true,
             width: width.clamp(MIN_BOX_WIDTH, MAX_BOX_WIDTH),
         }
     }
@@ -87,6 +124,7 @@ impl TerminalCaps {
             is_tty: true,
             color: true,
             unicode: true,
+            reduced_motion: false,
             width: width.clamp(MIN_BOX_WIDTH, MAX_BOX_WIDTH),
         }
     }
@@ -99,20 +137,22 @@ impl TerminalCaps {
         }
     }
 
+    // PlayStation 1-4 inspired nocturnal console palette:
+    // muted slate/cobalt borders, luminous cool-silver accents, disciplined status tones.
     fn border(&self, text: &str) -> String {
         self.paint("38;5;67", text)
     }
 
     fn accent(&self, text: &str) -> String {
-        self.paint("1;38;5;51", text)
+        self.paint("1;38;5;153", text)
     }
 
     fn ok(&self, text: &str) -> String {
-        self.paint("1;38;5;82", text)
+        self.paint("1;38;5;114", text)
     }
 
     fn warn(&self, text: &str) -> String {
-        self.paint("1;38;5;214", text)
+        self.paint("1;38;5;221", text)
     }
 
     fn err(&self, text: &str) -> String {
@@ -120,12 +160,1049 @@ impl TerminalCaps {
     }
 
     fn dim(&self, text: &str) -> String {
-        self.paint("38;5;244", text)
+        self.paint("38;5;245", text)
     }
 
     fn bold(&self, text: &str) -> String {
-        self.paint("1", text)
+        self.paint("1;38;5;255", text)
     }
+
+    pub fn cyan(&self, text: &str) -> String {
+        self.paint("1;38;5;81", text)
+    }
+
+    pub fn blue_recovery(&self, text: &str) -> String {
+        self.paint("1;38;5;75", text)
+    }
+
+    pub fn crimson(&self, text: &str) -> String {
+        self.paint("1;38;5;160", text)
+    }
+
+    pub fn ok_text(&self, text: &str) -> String {
+        self.ok(text)
+    }
+
+    pub fn warn_text(&self, text: &str) -> String {
+        self.warn(text)
+    }
+
+    pub fn err_text(&self, text: &str) -> String {
+        self.err(text)
+    }
+
+    pub fn dim_text(&self, text: &str) -> String {
+        self.dim(text)
+    }
+
+    pub fn accent_text(&self, text: &str) -> String {
+        self.accent(text)
+    }
+
+    pub fn border_text(&self, text: &str) -> String {
+        self.border(text)
+    }
+
+    pub fn bold_text(&self, text: &str) -> String {
+        self.bold(text)
+    }
+}
+
+/// Reusable semantic panel tones matching OPM's color rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Error,
+    Recovery,
+    RecoveryFailure,
+}
+
+/// Reusable framed status/notification panel shared by CLI and TUI.
+pub fn render_panel(
+    title: &str,
+    icon: Icon,
+    tone: PanelTone,
+    rows: &[(&str, &str)],
+    body: &[String],
+    caps: &TerminalCaps,
+) -> String {
+    let mut b = BoxBuilder::new(*caps);
+    let glyph = icon.glyph(caps.unicode);
+    let styled_title = match tone {
+        PanelTone::Neutral => caps.bold(title),
+        PanelTone::Info => caps.cyan(title),
+        PanelTone::Success => caps.ok(title),
+        PanelTone::Warning => caps.warn(title),
+        PanelTone::Error => caps.err(title),
+        PanelTone::Recovery => caps.blue_recovery(title),
+        PanelTone::RecoveryFailure => caps.crimson(title),
+    };
+    let styled_glyph = match tone {
+        PanelTone::Neutral => caps.accent(glyph),
+        PanelTone::Info => caps.cyan(glyph),
+        PanelTone::Success => caps.ok(glyph),
+        PanelTone::Warning => caps.warn(glyph),
+        PanelTone::Error => caps.err(glyph),
+        PanelTone::Recovery => caps.blue_recovery(glyph),
+        PanelTone::RecoveryFailure => caps.crimson(glyph),
+    };
+
+    b.top();
+    b.row(&format!(
+        "  {styled_glyph}  {}  //  {styled_title}",
+        caps.accent("OPM")
+    ));
+    if !rows.is_empty() || !body.is_empty() {
+        b.double_sep();
+    }
+    for (k, v) in rows {
+        b.kv(k, v);
+    }
+    if !rows.is_empty() && !body.is_empty() {
+        b.sep();
+    }
+    for line in body {
+        b.wrapped_row("  ", line, None);
+    }
+    b.bottom();
+    b.finish()
+}
+
+/// Compact reusable header line.
+#[allow(dead_code)]
+pub fn render_header(section: &str, subtitle: &str, caps: &TerminalCaps) -> String {
+    let brand = Icon::Brand.glyph(caps.unicode);
+    let sep = if caps.unicode { "─" } else { "-" };
+    let head = if subtitle.is_empty() {
+        format!(
+            "{} {} // {}",
+            caps.accent(brand),
+            caps.accent("OPM"),
+            caps.bold(section)
+        )
+    } else {
+        format!(
+            "{} {} // {}  {}",
+            caps.accent(brand),
+            caps.accent("OPM"),
+            caps.bold(section),
+            caps.dim(subtitle)
+        )
+    };
+    let rule = sep.repeat(caps.width.min(72));
+    format!("{head}\n{}", caps.border(&rule))
+}
+
+/// Compact reusable footer hint line.
+#[allow(dead_code)]
+pub fn render_footer(text: &str, caps: &TerminalCaps) -> String {
+    let sep = if caps.unicode { "─" } else { "-" };
+    let rule = sep.repeat(caps.width.min(72));
+    format!("{}\n{}", caps.border(&rule), caps.dim(text))
+}
+
+/// Render a status indicator badge with icon + text (never icon alone).
+#[allow(dead_code)]
+pub fn render_status_badge(icon: Icon, text: &str, tone: PanelTone, caps: &TerminalCaps) -> String {
+    let label = format!("{} {text}", icon.compact(caps.unicode));
+    match tone {
+        PanelTone::Neutral => caps.dim(&label),
+        PanelTone::Info => caps.cyan(&label),
+        PanelTone::Success => caps.ok(&label),
+        PanelTone::Warning => caps.warn(&label),
+        PanelTone::Error => caps.err(&label),
+        PanelTone::Recovery => caps.blue_recovery(&label),
+        PanelTone::RecoveryFailure => caps.crimson(&label),
+    }
+}
+
+/// Render detected native system package manager status (`opm sys`).
+pub fn render_sys_status(
+    env: &opm_core::sys_pm::SystemEnvironment,
+    backend: Result<&opm_core::sys_pm::DetectedBackend, &opm_core::sys_pm::SysError>,
+    configured_backend: &str,
+    privilege_helper: &str,
+    caps: &TerminalCaps,
+) -> String {
+    let env_label = if env.is_termux {
+        format!("{} / {} (Termux)", env.os, env.arch)
+    } else if let Some(distro) = &env.os_release_id {
+        format!("{} / {} ({distro})", env.os, env.arch)
+    } else {
+        format!("{} / {}", env.os, env.arch)
+    };
+    let available = if env.available_executables.is_empty() {
+        "none detected".to_string()
+    } else {
+        env.available_executables
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let helpers = if env.is_root {
+        "running as root".to_string()
+    } else if env.privilege_helpers.is_empty() {
+        "none detected".to_string()
+    } else {
+        env.privilege_helpers.join(", ")
+    };
+
+    match backend {
+        Ok(active) => {
+            let mut body = vec![format!("Selection reason: {}", active.reason)];
+            for note in &active.notes {
+                body.push(format!("Note: {note}"));
+            }
+            if !active.alternatives.is_empty() {
+                body.push(format!(
+                    "Other detected backends: {}",
+                    active.alternatives.join(", ")
+                ));
+            }
+            body.push(
+                "Commands: search, info, install, remove, update, upgrade, list, clean".into(),
+            );
+            let display = active.kind.display_name();
+            render_panel(
+                "SYSTEM PACKAGE MANAGER",
+                Icon::SystemPackage,
+                PanelTone::Info,
+                &[
+                    ("Environment", &env_label),
+                    ("Active backend", &display),
+                    ("Executable", &active.executable),
+                    ("Config backend", configured_backend),
+                    ("Available", &available),
+                    ("Priv. helper", &format!("{privilege_helper} ({helpers})")),
+                ],
+                &body,
+                caps,
+            )
+        }
+        Err(err) => {
+            let mut body = vec![err.message.clone()];
+            if !err.hint.is_empty() {
+                body.push(format!("Hint: {}", err.hint));
+            }
+            render_panel(
+                "SYSTEM PACKAGE MANAGER UNAVAILABLE",
+                Icon::Warning,
+                PanelTone::Warning,
+                &[
+                    ("Environment", &env_label),
+                    ("Config backend", configured_backend),
+                    ("Available", &available),
+                    ("Priv. helper", &format!("{privilege_helper} ({helpers})")),
+                ],
+                &body,
+                caps,
+            )
+        }
+    }
+}
+
+/// Render an explicit pre-execution preview for an `opm sys` operation.
+pub fn render_sys_plan(plan: &opm_core::sys_pm::ExecutionPlan, caps: &TerminalCaps) -> String {
+    let display = plan.backend.kind.display_name();
+    let command = plan.display_command();
+    let pkg = plan.package.as_deref().unwrap_or("(all / none)");
+    let priv_text = if plan.needs_privileges {
+        format!(
+            "YES (via {})",
+            plan.privilege_helper.as_deref().unwrap_or("root")
+        )
+    } else {
+        "No".into()
+    };
+    let tone = if plan.destructive {
+        PanelTone::Warning
+    } else if plan.needs_privileges {
+        PanelTone::Warning
+    } else {
+        PanelTone::Info
+    };
+    let icon = if plan.destructive {
+        Icon::Warning
+    } else {
+        Icon::SystemPackage
+    };
+    let mut rows = vec![
+        ("Backend", display.as_str()),
+        ("Operation", plan.operation.label()),
+    ];
+    if plan.package.is_some() {
+        rows.push(("Package", pkg));
+    }
+    rows.push(("Command", command.as_str()));
+    rows.push(("Privileges", priv_text.as_str()));
+
+    let mut body = Vec::new();
+    if plan.destructive {
+        body.push("This operation modifies or removes system packages/cache.".into());
+    }
+    if plan.needs_privileges {
+        body.push("This command requests elevated privileges via the configured helper.".into());
+    }
+
+    render_panel("SYSTEM PACKAGE OPERATION", icon, tone, &rows, &body, caps)
+}
+
+/// Red critical diagnostic screen with background report collection.
+fn redact_report_text(value: &str) -> String {
+    value
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let sensitive = [
+                "password=",
+                "token=",
+                "authorization:",
+                "api_key=",
+                "api-key=",
+                "secret=",
+                "access_token=",
+                "refresh_token=",
+            ];
+
+            if sensitive.iter().any(|key| lower.contains(key)) {
+                "[REDACTED SENSITIVE LINE]".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn write_crash_report(
+    code: ErrorCode,
+    operation: &str,
+    error: &str,
+    recovery: &str,
+    backtrace: String,
+) -> Result<std::path::PathBuf, String> {
+    let info = code.info();
+    let directory = opm_core::paths::data_dir().join("crash-reports");
+
+    fs::create_dir_all(&directory)
+        .map_err(|e| format!("Could not create report directory: {e}"))?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+
+    let report_id = format!(
+        "OPM-{}-{}-{}",
+        now.as_secs(),
+        now.subsec_nanos(),
+        std::process::id()
+    );
+
+    let path = directory.join(format!("{report_id}.txt"));
+
+    let causes = info
+        .possible_causes
+        .iter()
+        .map(|cause| format!("- {cause}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let report = format!(
+        r#"OPM CRITICAL DIAGNOSTIC REPORT
+================================
+Report ID: {report_id}
+Timestamp Unix: {}
+OPM version: {}
+Operating system: {}
+Architecture: {}
+Process ID: {}
+
+Error code: {}
+Severity: {:?}
+Title: {}
+
+FAILED OPERATION / LAST KNOWN STAGE
+{}
+
+CONFIRMED ERROR
+{}
+
+POSSIBLE CAUSES (UNCONFIRMED)
+{}
+
+RECOVERY INFORMATION
+{}
+
+CALLER THREAD BACKTRACE
+{}
+"#,
+        now.as_secs(),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id(),
+        info.code,
+        info.severity,
+        info.title,
+        redact_report_text(operation),
+        redact_report_text(error),
+        causes,
+        redact_report_text(recovery),
+        backtrace,
+    );
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Could not create report file: {e}"))?;
+
+    use std::io::Write;
+    file.write_all(report.as_bytes())
+        .map_err(|e| format!("Could not write report: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not sync report: {e}"))?;
+
+    Ok(path)
+}
+
+pub fn show_critical_failure(code: ErrorCode, operation: &str, error: &str, recovery: &str) {
+    let caps = TerminalCaps::detect_stderr();
+    let info = code.info();
+
+    crate::audio::failure();
+
+    let (sender, receiver) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
+
+    let operation_owned = operation.to_string();
+    let error_owned = error.to_string();
+    let recovery_owned = recovery.to_string();
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+
+    thread::spawn(move || {
+        let result = write_crash_report(
+            code,
+            &operation_owned,
+            &error_owned,
+            &recovery_owned,
+            backtrace,
+        );
+        let _ = sender.send(result);
+    });
+
+    let width = env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(80)
+        .clamp(40, 160);
+
+    let height = env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(12, 60);
+
+    let background = "\x1b[48;5;124m";
+    let foreground = "\x1b[38;5;223m";
+    let muted = "\x1b[38;5;245m";
+    let warning = "\x1b[38;5;215m";
+
+    let fit = |value: &str| -> String {
+        let clean: String = value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(width.saturating_sub(4))
+            .collect();
+        format!("{clean:<width$}", width = width)
+    };
+
+    let mut report_status = "COLLECTING DIAGNOSTIC REPORT".to_string();
+    let mut report_received = false;
+
+    let mut stderr = io::stderr().lock();
+
+    if caps.is_tty && caps.color {
+        let _ = write!(stderr, "\x1b[?1049h\x1b[?25l{background}\x1b[2J\x1b[H");
+
+        for row in 1..=height {
+            let _ = write!(stderr, "\x1b[{row};1H{background}{}", " ".repeat(width));
+        }
+
+        let mut lines: Vec<(&str, String)> = vec![
+            (foreground, "OPM // CRITICAL FAILURE".into()),
+            (foreground, "SYSTEM INTEGRITY COMPROMISED".into()),
+            (muted, format!("ERROR CODE: {}", info.code)),
+            (muted, format!("SEVERITY: {:?}", info.severity)),
+            (foreground, format!("OPERATION: {operation}")),
+            (foreground, format!("CONFIRMED ERROR: {error}")),
+            (warning, "POSSIBLE CAUSES (UNCONFIRMED):".into()),
+        ];
+
+        for cause in info.possible_causes {
+            lines.push((warning, format!("  - {cause}")));
+        }
+
+        lines.push((muted, "RECOVERY INSTRUCTIONS:".into()));
+        lines.push((foreground, recovery.to_string()));
+        lines.push((muted, "DIAGNOSTIC REPORT:".into()));
+
+        for (index, (color, value)) in lines.iter().enumerate() {
+            let row = index + 2;
+            if row >= height.saturating_sub(3) {
+                break;
+            }
+
+            let _ = write!(stderr, "\x1b[{row};1H{background}{color}{}", fit(value));
+        }
+
+        let _ = stderr.flush();
+    } else {
+        eprintln!("CRITICAL FAILURE // {}", info.code);
+        eprintln!("SEVERITY: {:?}", info.severity);
+        eprintln!("OPERATION: {operation}");
+        eprintln!("CONFIRMED ERROR: {error}");
+        eprintln!("POSSIBLE CAUSES (UNCONFIRMED):");
+        for cause in info.possible_causes {
+            eprintln!("  - {cause}");
+        }
+        eprintln!("RECOVERY: {recovery}");
+    }
+
+    // The report worker never controls the shutdown deadline.
+    let started = Instant::now();
+    let duration = Duration::from_secs(15);
+
+    while started.elapsed() < duration {
+        if !report_received {
+            if let Ok(result) = receiver.try_recv() {
+                report_received = true;
+                report_status = match result {
+                    Ok(path) => format!("SAVED: {}", path.display()),
+                    Err(message) => format!("REPORT FAILED: {message}"),
+                };
+            }
+        }
+
+        let remaining = 15u64.saturating_sub(started.elapsed().as_secs());
+
+        if caps.is_tty && caps.color {
+            let report_row = height.saturating_sub(3);
+            let countdown_row = height.saturating_sub(2);
+
+            let _ = write!(
+                stderr,
+                "\x1b[{report_row};1H{background}{muted}{}",
+                fit(&report_status)
+            );
+
+            let countdown = format!("OPM WILL CLOSE IN {remaining} SECONDS");
+
+            let _ = write!(
+                stderr,
+                "\x1b[{countdown_row};1H{background}{foreground}{}",
+                fit(&countdown)
+            );
+
+            let _ = stderr.flush();
+        }
+
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if !report_received {
+        if let Ok(result) = receiver.try_recv() {
+            report_status = match result {
+                Ok(path) => format!("SAVED: {}", path.display()),
+                Err(message) => format!("REPORT FAILED: {message}"),
+            };
+        } else {
+            report_status = "REPORT COLLECTION DID NOT FINISH BEFORE SHUTDOWN".into();
+        }
+    }
+
+    if caps.is_tty && caps.color {
+        let report_row = height.saturating_sub(3);
+        let _ = write!(
+            stderr,
+            "\x1b[{report_row};1H{background}{muted}{}",
+            fit(&report_status)
+        );
+        let _ = write!(stderr, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stderr.flush();
+    } else {
+        eprintln!("{report_status}");
+    }
+}
+
+/// Key events recognized during the recovery cancellation window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKey {
+    Cancel,
+}
+
+/// Pure, testable state machine for the two-step 3-second recovery cancellation window.
+///
+/// - Initial window: 3 seconds.
+/// - First Ctrl+C / Q / q: displays warning, invokes `on_first_warning` (plays `error-2.mp3`),
+///   restarts a 3-second confirmation window.
+/// - Second Ctrl+C / Q / q: returns `RecoveryDecision::Abort`.
+/// - Expiration without second press: returns `RecoveryDecision::Proceed`.
+pub fn evaluate_recovery_cancellation<F, W>(
+    keys: &std::sync::mpsc::Receiver<RecoveryKey>,
+    window: Duration,
+    mut on_tick: F,
+    mut on_first_warning: W,
+) -> RecoveryDecision
+where
+    F: FnMut(bool, f64),
+    W: FnMut(),
+{
+    let mut warned = false;
+    let mut deadline = Instant::now() + window;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return RecoveryDecision::Proceed;
+        }
+        let remaining = (deadline - now).as_secs_f64();
+        on_tick(warned, remaining);
+
+        let wait = (deadline - now).min(Duration::from_millis(80));
+        match keys.recv_timeout(wait) {
+            Ok(RecoveryKey::Cancel) => {
+                if !warned {
+                    warned = true;
+                    on_first_warning();
+                    deadline = Instant::now() + window;
+                } else {
+                    return RecoveryDecision::Abort;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if now >= deadline {
+                    return RecoveryDecision::Proceed;
+                }
+                thread::sleep(wait);
+            }
+        }
+    }
+}
+
+/// RAII guard switching a Unix TTY into raw non-canonical mode via `stty` and restoring on drop.
+#[cfg(unix)]
+struct RawTtyGuard {
+    saved: Option<String>,
+}
+
+#[cfg(unix)]
+impl RawTtyGuard {
+    fn enter() -> Self {
+        let saved = Command::new("stty")
+            .arg("-g")
+            .stdin(std::process::Stdio::inherit())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+        if saved.is_some() {
+            let _ = Command::new("stty")
+                .args(["-echo", "-icanon", "-isig", "min", "0", "time", "1"])
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+        Self { saved }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawTtyGuard {
+    fn drop(&mut self) {
+        if let Some(ref state) = self.saved {
+            let _ = Command::new("stty")
+                .arg(state)
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+}
+
+fn draw_blue_recovery_frame(
+    width: usize,
+    height: usize,
+    backup_verified: bool,
+    status_line: &str,
+    sub_line: &str,
+    warning_active: bool,
+    controls_line: Option<&str>,
+) {
+    let bg = "\x1b[48;5;18m";
+    let fg = "\x1b[38;5;231m";
+    let ice = "\x1b[38;5;153m";
+    let muted = "\x1b[38;5;117m";
+    let warn_bg = "\x1b[48;5;58m";
+    let warn_fg = "\x1b[1;38;5;226m";
+    let fit = |s: &str| {
+        let clean: String = s
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(width.saturating_sub(4))
+            .collect();
+        format!("  {clean:<w$}", w = width.saturating_sub(2))
+    };
+
+    let mut stderr = io::stderr().lock();
+    let _ = write!(stderr, "\x1b[?1049h\x1b[?25l{bg}\x1b[H");
+    for row in 1..=height {
+        let _ = write!(stderr, "\x1b[{row};1H{bg}{}", " ".repeat(width));
+    }
+
+    let rule = "=".repeat(width.saturating_sub(4).min(64));
+    let mut rows: Vec<(&str, &str, String)> = vec![
+        (bg, ice, "OPM // AUTOMATIC RECOVERY".into()),
+        (bg, fg, "RESTORING PREVIOUS VERIFIED EXECUTABLE".into()),
+        (bg, muted, rule),
+        (
+            bg,
+            if backup_verified { ice } else { warn_fg },
+            if backup_verified {
+                "BACKUP STATUS: VERIFIED (SHA-256 MATCHED)".into()
+            } else {
+                "BACKUP STATUS: CHECKING".into()
+            },
+        ),
+        (bg, fg, format!("STAGE: {status_line}")),
+        (bg, muted, sub_line.to_string()),
+    ];
+
+    if warning_active {
+        rows.push((bg, fg, String::new()));
+        rows.push((
+            warn_bg,
+            warn_fg,
+            "WARNING: ABORTING RECOVERY LEAVES THE FAILED REPLACEMENT".into(),
+        ));
+        rows.push((
+            warn_bg,
+            warn_fg,
+            "PRESS Ctrl+C OR Q AGAIN TO CONFIRM ABORT.".into(),
+        ));
+    }
+
+    for (idx, (row_bg, color, text)) in rows.iter().enumerate() {
+        let row = idx + 3;
+        if row >= height.saturating_sub(3) {
+            break;
+        }
+        let _ = write!(stderr, "\x1b[{row};1H{row_bg}{color}{}", fit(text));
+    }
+
+    if let Some(ctrl) = controls_line {
+        let ctrl_row = height.saturating_sub(2);
+        let _ = write!(stderr, "\x1b[{ctrl_row};1H{bg}{ice}{}", fit(ctrl));
+    }
+
+    let _ = stderr.flush();
+}
+
+/// Run the interactive blue recovery screen with a genuine 3-second cancellation window.
+///
+/// Non-TTY execution proceeds immediately without waiting for keyboard input.
+pub fn run_recovery_cancellation_gate(ctx: &RecoveryContext) -> RecoveryDecision {
+    let caps = TerminalCaps::detect_stderr();
+    let stdin_tty = io::stdin().is_terminal();
+
+    if !caps.is_tty || !caps.color || !stdin_tty {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "OPM // AUTOMATIC RECOVERY");
+        let _ = writeln!(
+            stderr,
+            "Backup verified ({}). Non-interactive or plain session: proceeding immediately.",
+            ctx.backup_path.display()
+        );
+        let _ = stderr.flush();
+        return RecoveryDecision::Proceed;
+    }
+
+    let mut ambient = crate::audio::AmbientAudio::new();
+    ambient.recovery();
+
+    let width = env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(80)
+        .clamp(40, 160);
+    let height = env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(12, 60);
+
+    #[cfg(unix)]
+    let _raw_guard = RawTtyGuard::enter();
+
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_flag = Arc::clone(&stop_reader);
+    let (tx, rx) = std::sync::mpsc::channel::<RecoveryKey>();
+
+    let reader_handle = thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0u8; 1];
+        while !reader_flag.load(Ordering::Relaxed) {
+            match stdin.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    let b = buf[0];
+                    if b == 0x03 || b == b'q' || b == b'Q' {
+                        let _ = tx.send(RecoveryKey::Cancel);
+                    }
+                }
+                Ok(_) => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let decision = evaluate_recovery_cancellation(
+        &rx,
+        Duration::from_secs(3),
+        |warned, remaining| {
+            let secs = remaining.ceil().max(0.0) as u64;
+            let ctrl = if warned {
+                format!("Confirm abort with Ctrl+C or Q ({secs}s remaining)...")
+            } else {
+                format!("Press Ctrl+C or Q to abort recovery ({secs}s remaining)...")
+            };
+            let stage = if warned {
+                "Waiting for abort confirmation"
+            } else {
+                "Preparing automatic rollback"
+            };
+            let sub = format!("Target: {}", ctx.installed_path.display());
+            draw_blue_recovery_frame(width, height, true, stage, &sub, warned, Some(&ctrl));
+        },
+        || {
+            crate::audio::error_two();
+        },
+    );
+
+    stop_reader.store(true, Ordering::Relaxed);
+    drop(reader_handle);
+
+    if decision == RecoveryDecision::Proceed {
+        // Cancellation controls disappear once actual restoration begins.
+        draw_blue_recovery_frame(
+            width,
+            height,
+            true,
+            "Restoring verified backup (non-interruptible)",
+            "Checking restored executable SHA-256 checksum. Do not close this terminal.",
+            false,
+            None,
+        );
+    }
+
+    // Brief transition cue before handing back or switching to dark crimson.
+    ambient.stop();
+    if decision == RecoveryDecision::Abort {
+        // Leave alternate screen cleanly so dark-crimson screen takes over deliberately.
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stderr.flush();
+    }
+
+    decision
+}
+
+/// Display the blue recovery-in-progress screen without cancellation controls (non-interruptible).
+pub fn show_recovery_progress() {
+    let caps = TerminalCaps::detect_stderr();
+    if !caps.is_tty || !caps.color {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "OPM // AUTOMATIC RECOVERY");
+        let _ = writeln!(
+            stderr,
+            "Restoring the previous executable and verifying its checksum..."
+        );
+        let _ = stderr.flush();
+        return;
+    }
+
+    let width = env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(80)
+        .clamp(40, 160);
+    let height = env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(12, 60);
+    draw_blue_recovery_frame(
+        width,
+        height,
+        true,
+        "Restoring verified backup (non-interruptible)",
+        "Checking the restored executable SHA-256 checksum. Please do not close this terminal.",
+        false,
+        None,
+    );
+}
+
+/// Restore the normal terminal after the recovery attempt, showing a brief confirmation transition on success.
+pub fn close_recovery_progress() {
+    let caps = TerminalCaps::detect_stderr();
+    if caps.is_tty && caps.color {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stderr.flush();
+    }
+}
+
+/// Close the blue recovery screen with a deliberate success transition before returning to normal UI.
+pub fn finish_recovery_success_transition() {
+    let caps = TerminalCaps::detect_stderr();
+    if caps.is_tty && caps.color && !caps.reduced_motion {
+        let width = env::var("COLUMNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(80)
+            .clamp(40, 160);
+        let height = env::var("LINES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24)
+            .clamp(12, 60);
+        draw_blue_recovery_frame(
+            width,
+            height,
+            true,
+            "Restoration verified",
+            "Previous executable checksum matched. Returning to OPM.",
+            false,
+            None,
+        );
+        thread::sleep(Duration::from_millis(650));
+    }
+    close_recovery_progress();
+}
+
+/// Dedicated recovery-failure screen. This is separate from the red critical-failure screen.
+pub fn show_recovery_failure(code: ErrorCode, operation: &str, error: &str, recovery: &str) {
+    let caps = TerminalCaps::detect_stderr();
+    let info = code.info();
+
+    crate::audio::recovery_failed();
+
+    let width = env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(80)
+        .clamp(40, 160);
+
+    let height = env::var("LINES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(12, 60);
+
+    let background = "\x1b[48;5;52m";
+    let foreground = "\x1b[38;5;223m";
+    let muted = "\x1b[38;5;245m";
+    let warning = "\x1b[38;5;215m";
+
+    let fit = |value: &str| -> String {
+        let clean: String = value
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(width.saturating_sub(1))
+            .collect();
+        format!("{clean:<width$}", width = width)
+    };
+
+    let mut stderr = io::stderr().lock();
+
+    if !caps.is_tty || !caps.color {
+        let _ = writeln!(stderr, "OPM // RECOVERY FAILURE");
+        let _ = writeln!(stderr, "{}", info.code);
+        let _ = writeln!(stderr, "OPERATION: {operation}");
+        let _ = writeln!(stderr, "ERROR: {error}");
+        let _ = writeln!(stderr, "RECOVERY INSTRUCTIONS: {recovery}");
+        let _ = stderr.flush();
+        return;
+    }
+
+    let _ = write!(stderr, "\x1b[?1049h\x1b[?25l{background}\x1b[2J\x1b[H");
+
+    for row in 1..=height {
+        let _ = write!(stderr, "\x1b[{row};1H{background}{}", " ".repeat(width));
+    }
+
+    let mut lines: Vec<(&str, String)> = vec![
+        (foreground, "OPM // RECOVERY FAILURE".into()),
+        (foreground, "AUTOMATIC RECOVERY COULD NOT COMPLETE".into()),
+        (muted, format!("ERROR CODE: {}", info.code)),
+        (muted, format!("ERROR: {}", info.title)),
+        (muted, format!("SEVERITY: {:?}", info.severity)),
+        (foreground, format!("OPERATION: {operation}")),
+        (warning, format!("CONFIRMED FAILURE: {error}")),
+        (warning, "POSSIBLE CAUSES:".into()),
+    ];
+
+    for cause in info.possible_causes {
+        lines.push((warning, format!("  - {cause}")));
+    }
+
+    lines.push((muted, "RECOVERY INSTRUCTIONS:".into()));
+    for rec_line in recovery.lines() {
+        lines.push((foreground, rec_line.to_string()));
+    }
+    lines.push((
+        warning,
+        "DO NOT DELETE OR OVERWRITE RECOVERY BACKUPS.".into(),
+    ));
+
+    for (index, (color, value)) in lines.iter().enumerate() {
+        let row = index + 2;
+        if row >= height.saturating_sub(3) {
+            break;
+        }
+
+        let _ = write!(stderr, "\x1b[{row};1H{background}{color}{}", fit(value));
+    }
+
+    let _ = stderr.flush();
+
+    let started = Instant::now();
+    let duration = Duration::from_secs(15);
+
+    while started.elapsed() < duration {
+        let remaining = 15u64.saturating_sub(started.elapsed().as_secs());
+        let countdown_row = height.saturating_sub(2);
+        let countdown = format!("RECOVERY SCREEN WILL CLOSE IN {remaining} SECONDS");
+
+        let _ = write!(
+            stderr,
+            "\x1b[{countdown_row};1H{background}{foreground}{}",
+            fit(&countdown)
+        );
+        let _ = stderr.flush();
+
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = write!(stderr, "\x1b[0m\x1b[?25h\x1b[?1049l");
+    let _ = stderr.flush();
 }
 
 struct BoxGlyphs {
@@ -613,12 +1690,21 @@ pub fn render_update_preview(plan: &UpdatePlan, caps: &TerminalCaps) -> String {
     b.kv("Platform", &platform_status);
 
     if let Some(asset) = &plan.asset {
+        b.kv("Artifact", &asset.name);
         if asset.size > 0 {
             b.kv("Download", &format_bytes(asset.size));
         }
     }
 
     if plan.compatible {
+        if let Some(hash) = &plan.checksum_sha256 {
+            let short = if hash.len() > 20 {
+                format!("{}...{}", &hash[..12], &hash[hash.len() - 8..])
+            } else {
+                hash.clone()
+            };
+            b.kv("SHA-256", &short);
+        }
         if let Some(source) = &plan.checksum_source {
             b.kv("Integrity", &format!("SHA-256 ({source})"));
         } else {
@@ -658,6 +1744,14 @@ pub fn render_update_preview(plan: &UpdatePlan, caps: &TerminalCaps) -> String {
         b.wrapped_row(
             &caps.ok(marker),
             personality::line(personality::Event::SelfUpdateUpToDate),
+            Some("38;5;250"),
+        );
+    } else if plan.status == AuditStatus::InstalledVersionNewer {
+        b.sep();
+        let marker = if caps.unicode { "  » " } else { "  >> " };
+        b.wrapped_row(
+            &caps.accent(marker),
+            "Installed version is newer than the latest published release. OPM will not downgrade automatically.",
             Some("38;5;250"),
         );
     }
@@ -771,6 +1865,232 @@ pub fn render_completion_card(
     b.finish()
 }
 
+/// Render the universal GitHub repository analysis panel.
+pub fn render_repo_analysis(analysis: &RepositoryAnalysis, caps: &TerminalCaps) -> String {
+    let mut b = BoxBuilder::new(*caps);
+    let marker = if caps.unicode { "◈" } else { "*" };
+
+    b.top();
+    b.row(&format!(
+        "  {}  {}  //  {}",
+        caps.accent(marker),
+        caps.accent("OPM"),
+        caps.bold("REPOSITORY ANALYSIS")
+    ));
+    b.double_sep();
+
+    b.kv(
+        "Repository",
+        &format!("{}/{}", analysis.owner, analysis.name),
+    );
+    if let Some(desc) = &analysis.description {
+        if !desc.trim().is_empty() {
+            b.wrapped_row("  Description: ", desc, Some("38;5;252"));
+        }
+    }
+    b.kv(
+        "Category",
+        &format!(
+            "{} ({} confidence)",
+            analysis.category.label(),
+            analysis.confidence.label()
+        ),
+    );
+    if let Some(subtype) = &analysis.subtype {
+        b.kv("Type", subtype);
+    }
+    if !analysis.secondary_categories.is_empty() {
+        let labels: Vec<&str> = analysis
+            .secondary_categories
+            .iter()
+            .map(|c| c.label())
+            .collect();
+        b.kv("Contains", &labels.join(", "));
+    }
+    if !analysis.languages.is_empty() {
+        b.kv("Language", &analysis.languages.join(", "));
+    }
+    if !analysis.build_systems.is_empty() {
+        let systems: Vec<&str> = analysis.build_systems.iter().map(|s| s.label()).collect();
+        b.kv("Build", &systems.join(", "));
+    }
+    if let Some(rel) = &analysis.available_releases {
+        let rel_str = match &analysis.release_date {
+            Some(d) => format!("v{rel} ({d})"),
+            None => format!("v{rel}"),
+        };
+        b.kv("Release", &rel_str);
+    } else {
+        b.kv("Release", "None published");
+    }
+    if !analysis.supported_architectures.is_empty() {
+        b.kv("Platforms", &analysis.supported_architectures.join(", "));
+    }
+    if let Some(artifact) = &analysis.selected_artifact {
+        let integrity = artifact.checksum_source.as_deref().unwrap_or("NO CHECKSUM");
+        b.kv(
+            "Artifact",
+            &format!(
+                "{} ({}) [{}]",
+                artifact.name,
+                format_bytes(artifact.size),
+                integrity
+            ),
+        );
+    } else if !analysis.release_artifacts.is_empty() {
+        b.kv(
+            "Artifacts",
+            &format!(
+                "{} available (none match host)",
+                analysis.release_artifacts.len()
+            ),
+        );
+    }
+
+    b.kv("Method", &analysis.install_strategy.label());
+
+    if !analysis.prerequisites.is_empty() {
+        b.kv("Requires", &analysis.prerequisites.join(", "));
+    }
+    if !analysis.dependencies.is_empty() {
+        let sample: Vec<String> = analysis
+            .dependencies
+            .iter()
+            .take(5)
+            .map(|d| d.name.clone())
+            .collect();
+        let extra = analysis.dependencies.len().saturating_sub(sample.len());
+        let dep_text = if extra > 0 {
+            format!("{} (+{extra} more)", sample.join(", "))
+        } else {
+            sample.join(", ")
+        };
+        b.kv("Deps", &dep_text);
+    }
+
+    // Maintenance & prominent archived banner
+    b.sep();
+    let maint_label = analysis.maintenance_status.label();
+    match &analysis.maintenance_status {
+        opm_core::repo_analysis::MaintenanceStatus::Archived {
+            last_commit,
+            last_release,
+        } => {
+            b.row(&format!("  {}", caps.warn("!!! ARCHIVED REPOSITORY !!!")));
+            b.wrapped_row(
+                "  ",
+                &format!(
+                    "Last commit: {}  |  Last release: {}",
+                    last_commit.as_deref().unwrap_or("unknown"),
+                    last_release.as_deref().unwrap_or("none")
+                ),
+                Some("38;5;245"),
+            );
+            b.wrapped_row(
+                "  ",
+                "Upstream development and maintenance have stopped. Archival does not prove malware, but unpatched flaws may exist.",
+                Some("38;5;221"),
+            );
+        }
+        opm_core::repo_analysis::MaintenanceStatus::Stale {
+            last_commit,
+            months_inactive,
+            ..
+        } => {
+            b.kv(
+                "Maintenance",
+                &format!(
+                    "{maint_label} ({months_inactive}m; last: {})",
+                    last_commit.as_deref().unwrap_or("unknown")
+                ),
+            );
+        }
+        _ => {
+            b.kv("Maintenance", maint_label);
+        }
+    }
+
+    if analysis.partial_analysis {
+        b.row(&format!(
+            "  {}  {}",
+            caps.warn("[!]"),
+            caps.warn("PARTIAL ANALYSIS (some upstream checks were incomplete)")
+        ));
+    }
+
+    // Security classification
+    let sec_label = analysis.security_status.label();
+    let styled_sec = match analysis.security_status {
+        SecurityStatus::NoKnownIssuesFound => caps.ok(sec_label),
+        SecurityStatus::MaintenanceWarning | SecurityStatus::Unverified => caps.warn(sec_label),
+        SecurityStatus::SecurityWarning
+        | SecurityStatus::KnownVulnerability
+        | SecurityStatus::Blocked => caps.err(sec_label),
+    };
+    b.kv("Security", &styled_sec);
+
+    if analysis.security_status == SecurityStatus::NoKnownIssuesFound {
+        b.wrapped_row(
+            "  ",
+            "No issues found by performed checks (not a guarantee of safety).",
+            Some("38;5;245"),
+        );
+    }
+
+    for ev in analysis.security_evidence.iter().take(6) {
+        b.wrapped_row("    - ", &ev.detail, Some("38;5;250"));
+    }
+
+    // Suitability summary
+    b.sep();
+    let suit_label = analysis.suitability.label();
+    let styled_suit = match analysis.suitability {
+        opm_core::repo_analysis::InstallSuitability::ReadyNativeOpm
+        | opm_core::repo_analysis::InstallSuitability::ReadyPrebuilt
+        | opm_core::repo_analysis::InstallSuitability::ReadySourceBuild => caps.ok(suit_label),
+        opm_core::repo_analysis::InstallSuitability::RequiresReview => caps.warn(suit_label),
+        opm_core::repo_analysis::InstallSuitability::NotInstallable
+        | opm_core::repo_analysis::InstallSuitability::Blocked => caps.err(suit_label),
+    };
+    b.kv("Suitability", &styled_suit);
+    b.wrapped_row("  ", &analysis.suitability_reason, Some("38;5;252"));
+
+    if let InstallStrategy::GuidedSourceBuild { commands, .. } = &analysis.install_strategy {
+        if !commands.is_empty() {
+            b.sep();
+            b.row(&format!(
+                "  {}",
+                caps.dim("Suggested build steps (not auto-executed):")
+            ));
+            for cmd in commands {
+                b.wrapped_row("    $ ", cmd, Some("38;5;153"));
+            }
+        }
+    }
+
+    if !analysis.warnings.is_empty() {
+        b.sep();
+        b.row(&format!("  {}", caps.warn("WARNINGS")));
+        for w in analysis.warnings.iter().take(6) {
+            b.wrapped_row("    ! ", w, Some("38;5;221"));
+        }
+    }
+
+    if !analysis.limitations.is_empty() {
+        b.sep();
+        b.row(&format!(
+            "  {}",
+            caps.dim("LIMITATIONS / UNAVAILABLE CHECKS")
+        ));
+        for l in analysis.limitations.iter().take(5) {
+            b.wrapped_row("    . ", l, Some("38;5;245"));
+        }
+    }
+
+    b.bottom();
+    b.finish()
+}
+
 /// Play a short, smooth completion sweep on capable terminals and print the summary card.
 pub fn show_completion_animation(
     old_version: &str,
@@ -779,14 +2099,14 @@ pub fn show_completion_animation(
     elapsed_seconds: f64,
     caps: &TerminalCaps,
 ) {
-    if caps.is_tty && caps.color && caps.unicode {
-        let steps = 16usize;
-        let width = 28usize;
+    if caps.is_tty && caps.color && caps.unicode && !caps.reduced_motion {
+        let steps = 14usize;
+        let width = 26usize;
         for step in 0..=steps {
             let filled = (step * width) / steps;
             let empty = width - filled;
             let bar = format!(
-                "\x1b[38;5;45m{}\x1b[38;5;82m{}\x1b[38;5;238m{}\x1b[0m",
+                "\x1b[38;5;67m{}\x1b[38;5;153m{}\x1b[38;5;238m{}\x1b[0m",
                 "█".repeat(filled.saturating_sub(1)),
                 if filled > 0 { "▓" } else { "" },
                 "░".repeat(empty)
@@ -796,9 +2116,9 @@ pub fn show_completion_animation(
             } else {
                 "Update verified! "
             };
-            eprint!("\r\x1b[2K  \x1b[1;38;5;51m::\x1b[0m {label}  [{bar}]");
+            eprint!("\r\x1b[2K  \x1b[1;38;5;153m◈\x1b[0m {label}  [{bar}]");
             let _ = io::stderr().flush();
-            thread::sleep(Duration::from_millis(22));
+            thread::sleep(Duration::from_millis(18));
         }
         eprintln!("\r\x1b[2K");
     }
@@ -807,6 +2127,176 @@ pub fn show_completion_animation(
         "{}",
         render_completion_card(old_version, new_version, sha256, elapsed_seconds, caps)
     );
+}
+
+/// Display a security warning and require explicit approval.
+/// Unlike ordinary confirmations, Enter never accepts this prompt.
+pub fn security_confirmation(
+    operation: &str,
+    risk: &str,
+    consequence: &str,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> io::Result<bool> {
+    let caps = TerminalCaps::detect_stdout();
+    crate::audio::security_warning();
+
+    fn wrap_text(value: &str, width: usize) -> Vec<String> {
+        let clean: String = value.chars().filter(|c| !c.is_control()).collect();
+
+        let mut lines = Vec::new();
+        let mut current = String::new();
+
+        for word in clean.split_whitespace() {
+            if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > width {
+                lines.push(current);
+                current = String::new();
+            }
+
+            if !current.is_empty() {
+                current.push(' ');
+            }
+
+            for character in word.chars() {
+                if current.chars().count() >= width {
+                    lines.push(current);
+                    current = String::new();
+                }
+                current.push(character);
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+
+        lines
+    }
+
+    if caps.is_tty && caps.color {
+        let width = caps.width.clamp(46, 74);
+        let inner = width - 4;
+        let screen_width = env::var("COLUMNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(width)
+            .max(width);
+        let height = env::var("LINES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24);
+
+        let amber = "\x1b[38;5;220m";
+        let bright = "\x1b[1;38;5;255m";
+        let muted = "\x1b[38;5;245m";
+        let body = "\x1b[38;5;252m";
+        let background = "\x1b[48;5;235m";
+
+        let mut lines: Vec<(&str, String)> = Vec::new();
+
+        lines.push((amber, "OPM // SECURITY PROTOCOL".into()));
+        lines.push((bright, "SECURITY WARNING".into()));
+        lines.push((muted, "Review this operation before continuing.".into()));
+        lines.push((amber, "────────────────────────────────────────".into()));
+        lines.push((muted, "OPERATION".into()));
+        for line in wrap_text(operation, inner) {
+            lines.push((body, line));
+        }
+        lines.push((amber, "────────────────────────────────────────".into()));
+        lines.push((muted, "DETECTED RISK".into()));
+        for line in wrap_text(risk, inner) {
+            lines.push((amber, line));
+        }
+        lines.push((muted, "POTENTIAL CONSEQUENCE".into()));
+        for line in wrap_text(consequence, inner) {
+            lines.push((body, line));
+        }
+        lines.push((amber, "────────────────────────────────────────".into()));
+        lines.push((
+            muted,
+            "Proceed only if you understand and accept this risk.".into(),
+        ));
+        lines.push((bright, "PROCEED? [y/N]".into()));
+
+        let panel_height = lines.len() + 2;
+        let top = height.saturating_sub(panel_height) / 2 + 1;
+        let left = screen_width.saturating_sub(width) / 2;
+
+        write!(writer, "\x1b[?1049h\x1b[?25l{background}\x1b[2J")?;
+
+        for row in 1..=height {
+            write!(
+                writer,
+                "\x1b[{row};1H{background}{}",
+                " ".repeat(screen_width)
+            )?;
+        }
+
+        let border = "─".repeat(width - 2);
+        write!(writer, "\x1b[{top};{}H{amber}┌{border}┐", left + 1)?;
+
+        for (index, (color, value)) in lines.iter().enumerate() {
+            let row = top + index + 1;
+            let clean = value.chars().take(inner).collect::<String>();
+            let padding = inner.saturating_sub(clean.chars().count());
+
+            write!(
+                writer,
+                "\x1b[{row};{}H{amber}│ {color}{clean}{}{amber} │",
+                left + 1,
+                " ".repeat(padding)
+            )?;
+        }
+
+        write!(
+            writer,
+            "\x1b[{};{}H{amber}└{border}┘",
+            top + panel_height - 1,
+            left + 1
+        )?;
+
+        let prompt_row = top + panel_height - 2;
+        write!(
+            writer,
+            "\x1b[{prompt_row};{}H{bright}PROCEED? [y/N] ",
+            left + 3
+        )?;
+    } else {
+        writeln!(writer, "OPM // SECURITY PROTOCOL")?;
+        writeln!(writer, "SECURITY WARNING")?;
+        writeln!(writer, "OPERATION: {operation}")?;
+        writeln!(writer, "DETECTED RISK: {risk}")?;
+        writeln!(writer, "POTENTIAL CONSEQUENCE: {consequence}")?;
+        write!(writer, "PROCEED? [y/N] ")?;
+    }
+
+    writer.flush()?;
+
+    let mut input = String::new();
+    let read_result = reader.read_line(&mut input);
+
+    if caps.is_tty && caps.color {
+        write!(writer, "\x1b[0m\x1b[?25h\x1b[?1049l")?;
+        writer.flush()?;
+    }
+
+    let read = read_result?;
+    if read == 0 {
+        return Ok(false);
+    }
+
+    let answer = input.trim().to_ascii_lowercase();
+    let approved = matches!(answer.as_str(), "y" | "yes");
+
+    if approved {
+        crate::audio::confirm();
+    }
+
+    Ok(approved)
 }
 
 /// Prompt the user for explicit yes/no confirmation.
@@ -832,7 +2322,646 @@ pub fn prompt_confirmation(
         return Ok(default_yes);
     }
 
-    Ok(matches!(answer.as_str(), "y" | "yes"))
+    let approved = matches!(answer.as_str(), "y" | "yes");
+    if approved {
+        crate::audio::confirm();
+    }
+    Ok(approved)
+}
+
+/// Live installation dashboard. Core progress events are rendered here,
+/// keeping terminal-specific behavior out of opm-core.
+pub struct InstallPanel {
+    caps: TerminalCaps,
+    repository: String,
+    completed: Vec<String>,
+    current: String,
+    detail: String,
+    failure: Option<String>,
+    critical_failure: Option<(String, String)>,
+    success: Option<String>,
+    previous_lines: usize,
+    last_percent: Option<u8>,
+    download_percent: Option<u8>,
+    download_detail: String,
+    completion_frame: Option<usize>,
+    adaptive_progress_color: bool,
+    completion_audio: Option<crate::audio::PreloadedCompletion>,
+    progress_audio: crate::audio::ProgressAudio,
+    ambient_audio: crate::audio::AmbientAudio,
+}
+
+impl InstallPanel {
+    pub fn new(repository: &str, adaptive_progress_color: bool) -> Self {
+        let mut panel = Self {
+            caps: TerminalCaps::detect_stderr(),
+            repository: repository.to_string(),
+            completed: Vec::new(),
+            current: "Resolving GitHub release".into(),
+            detail: String::new(),
+            failure: None,
+            critical_failure: None,
+            success: None,
+            previous_lines: 0,
+            last_percent: None,
+            download_percent: None,
+            download_detail: String::new(),
+            completion_frame: None,
+            adaptive_progress_color,
+            completion_audio: crate::audio::preload_completion(),
+            progress_audio: crate::audio::ProgressAudio::new(),
+            ambient_audio: crate::audio::AmbientAudio::new(),
+        };
+        panel.ambient_audio.operation();
+        panel.draw();
+        panel
+    }
+
+    fn next_stage(&mut self, label: &str) {
+        if !self.current.is_empty() {
+            crate::audio::stage_complete();
+            self.completed.push(self.current.clone());
+        }
+        // Keep operation ambience playing continuously across stages without restarting.
+        self.current = label.to_string();
+        self.detail.clear();
+        self.last_percent = None;
+    }
+
+    pub fn update(&mut self, event: InstallProgress) {
+        let mut should_draw = true;
+
+        match event {
+            InstallProgress::ResolvingRelease => {
+                self.current = "Resolving GitHub release".into();
+            }
+            InstallProgress::FetchingManifest => {
+                self.next_stage("Fetching package manifest");
+            }
+            InstallProgress::FetchingChecksum => {
+                self.next_stage("Fetching SHA-256 checksum");
+            }
+            InstallProgress::Downloading { current, total } => {
+                self.progress_audio.update(current);
+                if self.current != "Downloading package" {
+                    self.next_stage("Downloading package");
+                }
+
+                if let Some(total) = total.filter(|n| *n > 0) {
+                    let percent = ((current as u128 * 100) / total as u128).min(100) as u8;
+
+                    let previous = self.download_percent.unwrap_or(0);
+                    self.download_detail =
+                        format!("{} / {}", format_bytes(current), format_bytes(total));
+
+                    if self.last_percent == Some(percent) {
+                        return;
+                    }
+
+                    self.last_percent = Some(percent);
+                    self.detail = self.download_detail.clone();
+
+                    if self.caps.is_tty && !self.caps.reduced_motion && percent > previous {
+                        // Interpolate real progress updates into short,
+                        // smooth phosphor steps with a moving pixel highlight.
+                        const BAR_WIDTH: usize = 20;
+                        const FRAME_DELAY_MS: u64 = 14;
+
+                        let frames = ((percent - previous) as usize * 2).clamp(1, 8);
+
+                        for frame in 1..=frames {
+                            let intermediate = previous as u16
+                                + ((percent - previous) as u16 * frame as u16 / frames as u16);
+
+                            let intermediate = intermediate as u8;
+                            let filled = intermediate as usize * BAR_WIDTH / 100;
+
+                            self.download_percent = Some(intermediate);
+                            self.completion_frame = Some(filled.min(BAR_WIDTH - 1));
+
+                            self.draw();
+                            std::thread::sleep(std::time::Duration::from_millis(FRAME_DELAY_MS));
+                        }
+
+                        self.download_percent = Some(percent);
+                        self.completion_frame = None;
+                        should_draw = false;
+                        self.draw();
+                    } else {
+                        self.download_percent = Some(percent);
+
+                        // Avoid flooding redirected output.
+                        if !self.caps.is_tty && percent % 10 != 0 && percent != 100 {
+                            should_draw = false;
+                        }
+                    }
+                } else {
+                    self.download_detail = format!("{} downloaded", format_bytes(current));
+                    self.detail = self.download_detail.clone();
+                    if !self.caps.is_tty {
+                        should_draw = false;
+                    }
+                }
+            }
+            InstallProgress::Verifying => {
+                self.next_stage("Verifying SHA-256 checksum");
+            }
+            InstallProgress::Extracting => {
+                self.next_stage("Extracting package archive");
+            }
+            InstallProgress::Extracted { files } => {
+                self.detail = format!("Extracted {files} file(s)");
+            }
+            InstallProgress::Installing { current, total } => {
+                if self.current != "Installing package files" {
+                    self.next_stage("Installing package files");
+                }
+                self.detail = format!("File {current} of {total}");
+            }
+            InstallProgress::Recording => {
+                self.next_stage("Recording installation");
+            }
+            InstallProgress::Completed {
+                name,
+                version,
+                files,
+            } => {
+                crate::audio::stage_complete();
+                self.ambient_audio.stop();
+                self.download_percent = Some(100);
+                if self.download_detail.is_empty() {
+                    self.download_detail = "Download complete".into();
+                }
+
+                if !self.current.is_empty() {
+                    self.completed.push(self.current.clone());
+                    self.current.clear();
+                }
+                self.success = Some(format!(
+                    "Successfully installed {name} {version} ({files} file(s))"
+                ));
+            }
+        }
+
+        if should_draw {
+            self.draw();
+        }
+    }
+
+    pub fn finish_success(&mut self) {
+        self.ambient_audio.stop();
+        if let Some(mut audio) = self.completion_audio.take() {
+            audio.play();
+        } else {
+            crate::audio::completion();
+        }
+
+        if self.caps.is_tty && !self.caps.reduced_motion && self.success.is_some() {
+            // Smooth highlight sweep across the completed progress bar.
+            let width = 20;
+            for frame in 0..width {
+                self.completion_frame = Some(frame);
+                self.draw();
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            self.completion_frame = None;
+        }
+
+        self.draw();
+    }
+
+    pub fn finish_failure(&mut self, error: &str) {
+        self.ambient_audio.stop();
+        self.failure = Some(error.to_string());
+        crate::audio::failure();
+        self.draw();
+    }
+
+    pub fn finish_critical_failure(&mut self, code: ErrorCode, error: &str, recovery: &str) {
+        self.ambient_audio.stop();
+        show_critical_failure(code, "PACKAGE INSTALLATION", error, recovery);
+    }
+
+    fn draw(&mut self) {
+        if !self.caps.is_tty {
+            if let Some((error, recovery)) = &self.critical_failure {
+                eprintln!("CRITICAL INSTALLATION FAILURE: {error}");
+                eprintln!("RECOVERY REQUIRED: {recovery}");
+            } else if let Some(error) = &self.failure {
+                eprintln!("✖ Installation failed: {error}");
+            } else if let Some(success) = &self.success {
+                eprintln!("✓ {success}");
+            } else if !self.current.is_empty() {
+                let detail = if self.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", self.detail)
+                };
+                eprintln!("◈ {}{}", self.current, detail);
+            }
+            return;
+        }
+
+        let mut b = BoxBuilder::new(self.caps);
+
+        b.top();
+        b.row(
+            &self
+                .caps
+                .paint("1;38;5;223", "  OPM // PACKAGE INSTALLATION"),
+        );
+        b.wrapped_row("  ", &format!("Repository: {}", self.repository), None);
+        b.sep();
+
+        // Completed stages use muted phosphor.
+        for stage in &self.completed {
+            b.wrapped_row("  ", &format!("{} {}", self.caps.ok("✔"), stage), None);
+        }
+
+        // Keep the progress bar visible, including at 100%.
+        if let Some(percent) = self.download_percent {
+            let width = 20usize;
+            let filled = percent as usize * width / 100;
+
+            let (full, empty, sheen) = if self.caps.unicode {
+                ("█", "░", "▓")
+            } else {
+                ("#", "-", "=")
+            };
+
+            let mut bar_contents = String::new();
+            for i in 0..width {
+                if self.completion_frame == Some(i) {
+                    bar_contents.push_str(sheen);
+                } else if i < filled {
+                    bar_contents.push_str(full);
+                } else {
+                    bar_contents.push_str(empty);
+                }
+            }
+
+            let bar = format!(
+                "[{}] {:>3}%  {}",
+                bar_contents, percent, self.download_detail
+            );
+
+            let bar_color = if percent == 100 {
+                Some("1;38;5;114")
+            } else if self.adaptive_progress_color {
+                if percent >= 70 {
+                    Some("1;38;5;153")
+                } else if percent >= 30 {
+                    Some("1;38;5;75")
+                } else {
+                    Some("1;38;5;67")
+                }
+            } else {
+                None
+            };
+
+            b.wrapped_row("  DOWNLOAD ", &bar, bar_color);
+        }
+
+        if !self.current.is_empty() {
+            let marker = if self.caps.unicode { "◈" } else { "*" };
+
+            let stage_color =
+                if self.current.contains("Verifying") || self.current.contains("checksum") {
+                    "1;38;5;136"
+                } else {
+                    "1;38;5;223"
+                };
+
+            b.wrapped_row(
+                "  ",
+                &format!("{} {}", self.caps.paint(stage_color, marker), self.current),
+                None,
+            );
+
+            if !self.detail.is_empty() && self.current != "Downloading package" {
+                b.wrapped_row("    ", &self.caps.dim(&self.detail), None);
+            }
+        }
+
+        // Failures use oxidised crimson, with no fake crash effects.
+        if let Some((error, recovery)) = &self.critical_failure {
+            b.double_sep();
+            b.wrapped_row(
+                "  ",
+                &self.caps.paint("1;38;5;124", "!!! CRITICAL FAILURE !!!"),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("1;38;5;223", "INSTALLATION STATE MAY BE INCOMPLETE"),
+                None,
+            );
+            b.sep();
+            b.wrapped_row("  ", "OPERATION FAILED", Some("1;38;5;124"));
+            b.wrapped_row("  ", error, Some("38;5;223"));
+            b.sep();
+            b.wrapped_row("  ", "RECOVERY REQUIRED", Some("1;38;5;214"));
+            b.wrapped_row("  ", recovery, Some("38;5;223"));
+            b.wrapped_row(
+                "  ",
+                &self.caps.paint(
+                    "38;5;245",
+                    "Do not retry until the affected files have been inspected.",
+                ),
+                None,
+            );
+        } else if let Some(error) = &self.failure {
+            b.double_sep();
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("1;38;5;160", "!!! INSTALLATION ABORTED !!!"),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("1;38;5;203", "DANGER // OPERATION DID NOT COMPLETE"),
+                None,
+            );
+            b.sep();
+            b.wrapped_row("  ", error, Some("38;5;223"));
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("38;5;245", "Inspect the package state before retrying."),
+                None,
+            );
+        }
+
+        // Success uses subdued phosphor rather than bright neon green.
+        if let Some(success) = &self.success {
+            b.double_sep();
+            b.wrapped_row(
+                "  ",
+                &format!(
+                    "{} {}",
+                    self.caps.paint("1;38;5;108", "✓"),
+                    self.caps.paint("1;38;5;223", success)
+                ),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &self.caps.paint("38;5;245", "OPERATION COMPLETE"),
+                None,
+            );
+        }
+
+        b.bottom();
+
+        let rendered = b.finish();
+        let line_count = rendered.lines().count();
+
+        let mut stderr = io::stderr().lock();
+
+        if self.previous_lines > 0 {
+            let _ = write!(stderr, "\x1b[{}A\x1b[J", self.previous_lines);
+        }
+
+        let _ = writeln!(stderr, "{rendered}");
+        self.previous_lines = line_count + 1;
+        let _ = stderr.flush();
+    }
+}
+
+/// Live terminal dashboard for package removal.
+pub struct UninstallPanel {
+    caps: TerminalCaps,
+    name: String,
+    current: String,
+    detail: String,
+    removed: usize,
+    missing: usize,
+    directories: usize,
+    total: usize,
+    success: Option<String>,
+    failure: Option<String>,
+    previous_lines: usize,
+    completion_frame: Option<usize>,
+    ambient_audio: crate::audio::AmbientAudio,
+}
+
+impl UninstallPanel {
+    pub fn new(name: &str) -> Self {
+        let mut panel = Self {
+            caps: TerminalCaps::detect_stderr(),
+            name: name.to_string(),
+            current: "Inspecting installed package".into(),
+            detail: String::new(),
+            removed: 0,
+            missing: 0,
+            directories: 0,
+            total: 0,
+            success: None,
+            failure: None,
+            previous_lines: 0,
+            completion_frame: None,
+            ambient_audio: crate::audio::AmbientAudio::new(),
+        };
+        panel.ambient_audio.operation();
+        panel.draw();
+        panel
+    }
+
+    pub fn update(&mut self, event: UninstallProgress) {
+        match event {
+            UninstallProgress::Inspecting { name } => {
+                self.name = name;
+                self.current = "Inspecting package receipt".into();
+                self.detail.clear();
+            }
+            UninstallProgress::RemovingFile {
+                current,
+                total,
+                path,
+            } => {
+                self.current = "Removing package-owned files".into();
+                self.total = total;
+                self.detail = format!("File {current}/{total}: {path}");
+            }
+            UninstallProgress::CleaningDirectories => {
+                self.current = "Cleaning empty directories".into();
+                self.detail.clear();
+            }
+            UninstallProgress::Recording => {
+                self.current = "Updating package database".into();
+                self.detail = "Removing installed-package record".into();
+            }
+            UninstallProgress::Completed {
+                name,
+                version,
+                removed,
+                missing,
+                directories,
+            } => {
+                self.name = name;
+                self.removed = removed;
+                self.missing = missing;
+                self.directories = directories;
+                self.current.clear();
+                self.detail.clear();
+                self.success = Some(format!("Uninstalled {version}"));
+            }
+        }
+        self.draw();
+    }
+
+    pub fn finish_success(&mut self) {
+        self.ambient_audio.stop();
+        crate::audio::stage_complete();
+
+        if !self.caps.is_tty {
+            eprintln!(
+                "Removed {}: {} file(s) deleted, {} already missing, {} empty directorie(s) cleaned.",
+                self.name, self.removed, self.missing, self.directories
+            );
+            return;
+        }
+
+        if !self.caps.reduced_motion {
+            for frame in 0..20 {
+                self.completion_frame = Some(frame);
+                self.draw();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            self.completion_frame = None;
+        }
+        self.draw();
+    }
+
+    pub fn finish_failure(&mut self, error: &str) {
+        self.ambient_audio.stop();
+        self.failure = Some(error.to_string());
+        crate::audio::failure();
+        self.draw();
+
+        if !self.caps.is_tty {
+            eprintln!("Uninstall failed for {}: {error}", self.name);
+        }
+    }
+
+    fn draw(&mut self) {
+        if !self.caps.is_tty {
+            return;
+        }
+
+        let mut b = BoxBuilder::new(self.caps);
+        b.top();
+        b.row(
+            &self
+                .caps
+                .paint("1;38;5;160", "  OPM // PACKAGE UNINSTALLATION"),
+        );
+        b.wrapped_row("  ", &format!("Package: {}", self.name), None);
+        b.sep();
+
+        if !self.current.is_empty() {
+            let marker = if self.caps.unicode { "◈" } else { "*" };
+            b.wrapped_row(
+                "  ",
+                &format!("{} {}", self.caps.paint("1;38;5;203", marker), self.current),
+                None,
+            );
+        }
+
+        if !self.detail.is_empty() {
+            b.wrapped_row("    ", &self.caps.paint("38;5;167", &self.detail), None);
+        }
+
+        if self.total > 0 {
+            b.wrapped_row(
+                "  ",
+                &format!(
+                    "Files processed: {}/{}",
+                    self.removed + self.missing,
+                    self.total
+                ),
+                None,
+            );
+        }
+
+        if let Some(error) = &self.failure {
+            b.double_sep();
+            b.wrapped_row(
+                "  ",
+                &self.caps.paint("1;38;5;160", "!!! UNINSTALL ABORTED !!!"),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("1;38;5;203", "DANGER // FILESYSTEM STATE NEEDS ATTENTION"),
+                None,
+            );
+            b.sep();
+            b.wrapped_row("  ", error, Some("38;5;223"));
+            b.wrapped_row(
+                "  ",
+                &self.caps.paint(
+                    "38;5;245",
+                    "Some files or records may remain. Inspect before retrying.",
+                ),
+                None,
+            );
+        } else if let Some(success) = &self.success {
+            b.double_sep();
+            b.wrapped_row(
+                "  ",
+                &format!("{} {}", self.caps.paint("1;38;5;167", "✓"), success),
+                None,
+            );
+            b.wrapped_row("  ", &format!("Files deleted: {}", self.removed), None);
+            b.wrapped_row(
+                "  ",
+                &format!("Files already missing: {}", self.missing),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &format!("Empty directories cleaned: {}", self.directories),
+                None,
+            );
+            b.wrapped_row(
+                "  ",
+                &self
+                    .caps
+                    .paint("1;38;5;160", "PACKAGE RECORD REMOVED // OPERATION COMPLETE"),
+                None,
+            );
+        }
+
+        if let Some(frame) = self.completion_frame {
+            let mut sweep = vec!["─"; 20];
+            sweep[frame.min(19)] = "◆";
+            b.sep();
+            b.wrapped_row("  ", &self.caps.paint("1;38;5;160", &sweep.join("")), None);
+        }
+
+        b.bottom();
+        let rendered = b.finish();
+        let line_count = rendered.lines().count();
+        let mut stderr = io::stderr().lock();
+
+        if self.previous_lines > 0 {
+            let _ = write!(stderr, "\x1b[{}A\x1b[J", self.previous_lines);
+        }
+
+        let _ = writeln!(stderr, "{rendered}");
+        self.previous_lines = line_count + 1;
+        let _ = stderr.flush();
+    }
 }
 
 pub struct ProgressBar {
@@ -1062,6 +3191,11 @@ mod tests {
             } else {
                 None
             },
+            checksum_sha256: if compatible {
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into())
+            } else {
+                None
+            },
             changelog,
             error: None,
         }
@@ -1096,7 +3230,9 @@ mod tests {
         assert!(out.contains("v0.2.0"));
         assert!(out.contains("2026-12-21"));
         assert!(out.contains("Android ARM64"));
+        assert!(out.contains("opm-0.2.0-android-aarch64.tar.gz"));
         assert!(out.contains("4.28 MB"));
+        assert!(out.contains("0123456789ab...89abcdef"));
         assert!(out.contains("ATTENTION: Includes security and breaking changes."));
         assert!(out.contains("[NEW]  NEW FEATURES"));
         assert!(out.contains("[FIX]  BUG FIXES"));
@@ -1188,6 +3324,37 @@ mod tests {
     }
 
     #[test]
+    fn security_confirmation_requires_explicit_yes() {
+        let cases = [
+            ("y\n", true),
+            ("yes\n", true),
+            ("n\n", false),
+            ("\n", false),
+            ("maybe\n", false),
+            ("", false),
+        ];
+
+        for (input, expected) in cases {
+            let mut output = Vec::new();
+            let actual = security_confirmation(
+                "Install repository build",
+                "Repository is archived and no longer maintained",
+                "It may contain unpatched vulnerabilities",
+                &mut Cursor::new(input),
+                &mut output,
+            )
+            .unwrap();
+
+            assert_eq!(actual, expected, "unexpected result for {input:?}");
+            let rendered = String::from_utf8(output).unwrap();
+            assert!(rendered.contains("SECURITY WARNING"));
+            assert!(rendered.contains("archived and no longer maintained"));
+            assert!(rendered.contains("unpatched vulnerabilities"));
+            assert!(rendered.contains("[y/N]"));
+        }
+    }
+
+    #[test]
     fn box_borders_align_across_ansi_and_plain() {
         let plan = sample_plan(structured_changelog(), true);
         let plain = render_update_preview(&plan, &TerminalCaps::plain(62));
@@ -1198,6 +3365,122 @@ mod tests {
         let rich = render_update_preview(&plan, &TerminalCaps::rich(62));
         for line in rich.lines() {
             assert_eq!(visible_len(line), 62, "Misaligned rich line: {line}");
+        }
+    }
+
+    #[test]
+    fn renders_repo_analysis_with_archived_and_narrow_width() {
+        use opm_core::repo_analysis::{
+            InspectionData, RepoFileEntry, RepositoryMetadata, RepositorySnapshot,
+            analyze_repository,
+        };
+        use std::collections::BTreeMap;
+
+        let mut file_contents = BTreeMap::new();
+        file_contents.insert(
+            "Cargo.toml".into(),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n".into(),
+        );
+        let snap = RepositorySnapshot {
+            metadata: RepositoryMetadata {
+                owner: "Reingl".into(),
+                name: "old-tool".into(),
+                description: Some("Archived sample Rust utility".into()),
+                archived: true,
+                ..RepositoryMetadata::default()
+            },
+            tree: InspectionData::Available(vec![
+                RepoFileEntry {
+                    path: "Cargo.toml".into(),
+                    is_dir: false,
+                    size: 50,
+                    executable: false,
+                },
+                RepoFileEntry {
+                    path: "src/main.rs".into(),
+                    is_dir: false,
+                    size: 50,
+                    executable: false,
+                },
+            ]),
+            file_contents,
+            latest_release: InspectionData::Available(None),
+            latest_commit_date: InspectionData::Available(Some("2024-01-01T00:00:00Z".into())),
+            advisories: InspectionData::Available(Vec::new()),
+            dependabot_alerts: InspectionData::Available(Vec::new()),
+            target_os: "android".into(),
+            target_arch: "aarch64".into(),
+            reference_date: Some("2026-12-23".into()),
+        };
+
+        let report = analyze_repository(&snap);
+        let out = render_repo_analysis(&report, &TerminalCaps::plain(40));
+        assert!(out.contains("Reingl/old-tool"));
+        assert!(out.contains("ARCHIVED REPOSITORY"));
+        assert!(out.contains("MAINTENANCE WARNING"));
+        assert!(!out.contains('\x1b'));
+        assert!(out.is_ascii());
+    }
+
+    #[test]
+    fn recovery_cancellation_requires_two_presses_and_warns_once() {
+        use std::sync::mpsc;
+
+        // 1. No key pressed -> proceeds automatically.
+        let (_tx1, rx1) = mpsc::channel();
+        let d1 = evaluate_recovery_cancellation(
+            &rx1,
+            Duration::from_millis(40),
+            |_, _| {},
+            || {
+                panic!("should not warn");
+            },
+        );
+        assert_eq!(d1, RecoveryDecision::Proceed);
+
+        // 2. Single cancel press without confirmation -> warns once, still proceeds.
+        let (tx2, rx2) = mpsc::channel();
+        let warnings2 = std::cell::Cell::new(0usize);
+        tx2.send(RecoveryKey::Cancel).unwrap();
+        let d2 = evaluate_recovery_cancellation(
+            &rx2,
+            Duration::from_millis(50),
+            |_, _| {},
+            || warnings2.set(warnings2.get() + 1),
+        );
+        assert_eq!(d2, RecoveryDecision::Proceed);
+        assert_eq!(warnings2.get(), 1);
+
+        // 3. Two cancel presses -> warns once, then returns Abort.
+        let (tx3, rx3) = mpsc::channel();
+        let warnings3 = std::cell::Cell::new(0usize);
+        tx3.send(RecoveryKey::Cancel).unwrap();
+        tx3.send(RecoveryKey::Cancel).unwrap();
+        let d3 = evaluate_recovery_cancellation(
+            &rx3,
+            Duration::from_millis(200),
+            |_, _| {},
+            || warnings3.set(warnings3.get() + 1),
+        );
+        assert_eq!(d3, RecoveryDecision::Abort);
+        assert_eq!(warnings3.get(), 1);
+    }
+
+    #[test]
+    fn ahead_of_release_preview_preserves_artifact_size_and_checksum() {
+        let mut plan = sample_plan(ChangelogStatus::Missing, true);
+        plan.status = AuditStatus::InstalledVersionNewer;
+        plan.installed_version = "0.1.13".into();
+        plan.available_version = Some("0.1.12".into());
+
+        let out = render_update_preview(&plan, &TerminalCaps::plain(62));
+        assert!(out.contains("AHEAD OF LATEST RELEASE"));
+        assert!(out.contains("opm-0.2.0-android-aarch64.tar.gz"));
+        assert!(out.contains("4.28 MB"));
+        assert!(out.contains("0123456789ab...89abcdef"));
+        assert!(out.contains("will not downgrade"));
+        for line in out.lines() {
+            assert_eq!(visible_len(line), 62, "Misaligned line: {line}");
         }
     }
 }

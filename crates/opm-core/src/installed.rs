@@ -30,6 +30,8 @@ impl InstalledDatabase {
 
     /// Initialize the database schema or reject a newer schema.
     fn initialize(&self) -> rusqlite::Result<()> {
+        self.connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+
         let version: i64 = self
             .connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -118,6 +120,19 @@ impl InstalledDatabase {
         self.connection
             .query_row("SELECT COUNT(*) FROM owned_files", [], |row| row.get(0))
     }
+
+    /// Return whether foreign key enforcement is active on this connection.
+    pub fn foreign_keys_enabled(&self) -> rusqlite::Result<bool> {
+        let value: i64 = self
+            .connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        Ok(value == 1)
+    }
+
+    /// Access the underlying SQLite connection.
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +190,28 @@ mod tests {
         database.initialize().unwrap();
 
         assert_eq!(database.schema_version().unwrap(), 1);
+        assert!(database.foreign_keys_enabled().unwrap());
+    }
+
+    #[test]
+    fn enforces_foreign_keys_when_reopening_existing_db() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "opm-installed-fk-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+
+        {
+            let db = InstalledDatabase::open(&path).unwrap();
+            assert!(db.foreign_keys_enabled().unwrap());
+        }
+
+        let reopened = InstalledDatabase::open(&path).unwrap();
+        assert!(reopened.foreign_keys_enabled().unwrap());
+
+        let _ = std::fs::remove_file(path);
     }
 }

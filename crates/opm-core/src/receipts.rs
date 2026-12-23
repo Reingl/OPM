@@ -202,6 +202,7 @@ impl ReceiptStore {
             receipt.package.name,
             std::process::id()
         ));
+        let mut created_temp = false;
 
         let result = (|| -> Result<(), String> {
             let mut file = OpenOptions::new()
@@ -209,6 +210,7 @@ impl ReceiptStore {
                 .create_new(true)
                 .open(&temporary)
                 .map_err(|error| error.to_string())?;
+            created_temp = true;
 
             file.write_all(content.as_bytes())
                 .map_err(|error| error.to_string())?;
@@ -220,7 +222,7 @@ impl ReceiptStore {
             Ok(())
         })();
 
-        if result.is_err() {
+        if result.is_err() && created_temp {
             let _ = fs::remove_file(&temporary);
         }
 
