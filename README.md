@@ -1,4 +1,4 @@
-![OPM, the Open Package Manager](assets/documentation/banner.png)
+![OPM, the Open Package Manager](/assets/documentation/banner.png)
 
 # OPM
 
