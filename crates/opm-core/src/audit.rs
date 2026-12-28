@@ -359,6 +359,9 @@ mod tests {
             ("0.1.13", "0.1.12", AuditStatus::InstalledVersionNewer),
             ("0.1.12", "0.1.12", AuditStatus::UpToDate),
             ("0.1.12", "0.2.0", AuditStatus::UpdateAvailable),
+            ("0.1.13", "0.2.0", AuditStatus::UpdateAvailable),
+            ("0.2.0", "0.1.13", AuditStatus::InstalledVersionNewer),
+            ("0.2.0", "0.2.0", AuditStatus::UpToDate),
             // Multi-digit components (must NOT use lexicographical comparison)
             ("0.9.9", "0.10.0", AuditStatus::UpdateAvailable),
             ("1.2.10", "1.2.9", AuditStatus::InstalledVersionNewer),

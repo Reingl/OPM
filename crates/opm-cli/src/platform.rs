@@ -1,6 +1,7 @@
 use opm_config::OpmConfig;
-use std::env;
-use std::fs;
+use opm_core::platform_env::PlatformEnv;
+#[cfg(test)]
+use opm_core::platform_env::resolve_personality_id;
 
 pub fn detect_personality(config: &OpmConfig) -> String {
     let configured = &config.interface.personality;
@@ -14,40 +15,13 @@ pub fn detect_personality(config: &OpmConfig) -> String {
         return "custom".to_string();
     }
 
-    let prefix = env::var("PREFIX").unwrap_or_default();
-    let is_termux =
-        env::var_os("TERMUX_VERSION").is_some() || prefix.contains("/com.termux/files/usr");
-
-    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-
-    resolve_personality(&std::env::consts::OS, is_termux, &os_release)
+    PlatformEnv::detect_live().personality_id().to_string()
 }
 
+#[cfg(test)]
 fn resolve_personality(host_os: &str, is_termux: bool, os_release: &str) -> String {
-    if is_termux {
-        return "termux".to_string();
-    }
-
-    if host_os != "linux" {
-        return "custom".to_string();
-    }
-
-    let distro = os_release
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("ID=")
-                .map(|value| value.trim_matches('"').to_lowercase())
-        })
-        .unwrap_or_default();
-
-    match distro.as_str() {
-        "arch" | "manjaro" | "endeavouros" => "pacman",
-        "debian" | "ubuntu" | "linuxmint" | "pop" => "apt",
-        "fedora" | "rhel" | "centos" => "dnf",
-        "alpine" => "apk",
-        _ => "custom",
-    }
-    .to_string()
+    let distro = opm_core::platform_env::parse_os_release_id(os_release);
+    resolve_personality_id(host_os, is_termux, distro.as_deref()).to_string()
 }
 
 #[cfg(test)]

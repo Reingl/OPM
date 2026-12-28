@@ -1362,6 +1362,99 @@ where
     })
 }
 
+/// Replace the OPM executable and runtime assets as one atomic transaction.
+///
+/// Order:
+/// 1. Stage, back up, and swap executable (preserving executable backup).
+/// 2. Verify executable (`verify_exe`).
+/// 3. If `archive_path` is provided, stage, verify, and swap runtime assets (keeping asset backup).
+/// 4. Post-swap verify runtime assets (`verify_runtime_assets` / `verify_audio_directory`).
+/// 5. If ANY step fails, roll back assets first (including partial swaps), then roll back executable.
+/// 6. Only after both executable and runtime assets succeed and verify are backups removed.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_executable_with_assets_transaction<F, G, C>(
+    installed: &Path,
+    candidate: &Path,
+    expected_candidate_sha256: &str,
+    archive_path: Option<&Path>,
+    target_share_dir: &Path,
+    target_version: &str,
+    verify_exe: F,
+    on_cancel_gate: G,
+    on_recovery: C,
+) -> Result<(ReplacementReport, Option<usize>), ReplacementFailure>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+    G: FnMut(&RecoveryContext) -> RecoveryDecision,
+    C: FnMut(RecoveryEvent),
+{
+    let mut installed_assets: Option<usize> = None;
+    let report = replace_executable_safely_with_cancellation(
+        installed,
+        candidate,
+        expected_candidate_sha256,
+        |exe_path| {
+            // 1. Verify replacement executable first.
+            verify_exe(exe_path)?;
+
+            // 2. Stage, verify, and swap runtime assets while executable backup is STILL held.
+            if let Some(archive) = archive_path {
+                let mut asset_tx = crate::runtime_assets::begin_runtime_assets_transaction(
+                    archive,
+                    target_share_dir,
+                    target_version,
+                )
+                .map_err(|e| format!("Runtime asset update failed: {e}"))?;
+
+                // 3. Post-swap integrity verification of the live destination.
+                let manifest_file =
+                    target_share_dir.join(crate::runtime_assets::RUNTIME_MANIFEST_FILENAME);
+                if manifest_file.is_file() {
+                    let check = crate::runtime_assets::verify_runtime_assets(
+                        target_share_dir,
+                        target_version,
+                    );
+                    if !check.is_ok() {
+                        let rb = asset_tx.rollback();
+                        let rb_note = rb.err().map(|e| format!("; {e}")).unwrap_or_default();
+                        return Err(format!(
+                            "Post-install runtime asset verification failed: {}{rb_note}",
+                            check.issues.join("; ")
+                        ));
+                    }
+                } else if target_share_dir.join("audio").is_dir() {
+                    let check = crate::audio_assets::verify_audio_directory(
+                        &target_share_dir.join("audio"),
+                        target_version,
+                    );
+                    if !check.is_ok() {
+                        let rb = asset_tx.rollback();
+                        let rb_note = rb.err().map(|e| format!("; {e}")).unwrap_or_default();
+                        return Err(format!(
+                            "Post-install audio verification failed: {}{rb_note}",
+                            check
+                                .issues
+                                .iter()
+                                .map(|i| i.description())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ));
+                    }
+                }
+
+                // 4. Only commit assets after both binary AND asset verification passed.
+                installed_assets = Some(asset_tx.commit());
+            }
+
+            Ok(())
+        },
+        on_cancel_gate,
+        on_recovery,
+    )?;
+
+    Ok((report, installed_assets))
+}
+
 /// Write bytes cleanly to a path (helper for tests and metadata writing).
 #[allow(dead_code)]
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2468,6 +2561,70 @@ other = ["Updated README documentation"]
                 .as_deref()
                 .unwrap()
                 .contains("did not match")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn self_update_rolls_back_executable_and_runtime_assets_together() {
+        let dir = temp_dir("exe-and-assets-rollback");
+        let bin_dir = dir.join("bin");
+        let share_dir = dir.join("share/opm");
+        let project = dir.join("project");
+        let payload = dir.join("payload");
+        let dist = dir.join("dist");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&share_dir.join("audio")).unwrap();
+        fs::create_dir_all(&project.join("assets/audio")).unwrap();
+        fs::create_dir_all(&payload.join("bin")).unwrap();
+
+        let installed = bin_dir.join("opm");
+        let candidate = dir.join("candidate-opm");
+        fs::write(&installed, b"old-opm-bin").unwrap();
+        fs::write(&candidate, b"new-opm-bin").unwrap();
+        ensure_executable_permissions(&installed).unwrap();
+        ensure_executable_permissions(&candidate).unwrap();
+        let candidate_hash = sha256_file(&candidate).unwrap();
+
+        // Pre-existing v1 asset
+        fs::write(share_dir.join("audio/confirm.mp3"), b"old-audio").unwrap();
+
+        // Build archive containing v2 asset compatible with 0.1.13
+        fs::write(project.join("assets/audio/confirm.mp3"), b"new-audio").unwrap();
+        fs::write(payload.join("bin/opm"), b"new-opm-bin").unwrap();
+        crate::runtime_assets::stage_runtime_assets(
+            &project,
+            &payload,
+            "0.1.13",
+            ">=0.1.13, <1.0.0",
+            true,
+        )
+        .unwrap();
+        let archive = crate::package_archive::build_package_archive(
+            &payload, &dist, "opm", "0.1.13", "android", "aarch64",
+        )
+        .unwrap();
+
+        // Pass an incompatible target_version so runtime asset update fails after exe swap!
+        let failure = replace_executable_with_assets_transaction(
+            &installed,
+            &candidate,
+            &candidate_hash,
+            Some(&archive.archive_path),
+            &share_dir,
+            "0.1.12",
+            |_| Ok(()),
+            |_| RecoveryDecision::Proceed,
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(failure.rollback_restored);
+        assert_eq!(fs::read(&installed).unwrap(), b"old-opm-bin");
+        assert_eq!(
+            fs::read(share_dir.join("audio/confirm.mp3")).unwrap(),
+            b"old-audio"
         );
 
         let _ = fs::remove_dir_all(dir);

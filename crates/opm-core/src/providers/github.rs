@@ -15,10 +15,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const GITHUB_API: &str = "https://api.github.com";
+const GITHUB_UPLOAD_HOST: &str = "uploads.github.com";
 const MAX_METADATA_REDIRECTS: usize = 5;
+const MAX_UPLOAD_REDIRECTS: usize = 5;
 const TRUSTED_ASSET_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
+    "uploads.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
@@ -156,22 +159,42 @@ pub struct ReleaseAsset {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PublishOptions {
+    /// Leave the release as an unpublished draft after uploading assets.
+    pub draft: bool,
+    /// Mark the published release as a prerelease.
+    pub prerelease: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PublishedRelease {
     pub tag: String,
     pub url: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub verified_assets: usize,
 }
 
 #[derive(Debug, Deserialize)]
 struct CreatedRelease {
     id: u64,
     html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
 }
 
 pub struct GitHubReleaseProvider {
     client: Client,
+    upload_client: Client,
     metadata_client: Client,
     api_base: String,
+    uploads_base: String,
+    allow_loopback_uploads: bool,
 }
 
 /// Adapter that exposes a GitHub repository as a provider-agnostic `UpdateSource`.
@@ -234,18 +257,27 @@ impl GitHubReleaseProvider {
     }
 
     pub(crate) fn with_api_base(api_base: impl Into<String>) -> Result<Self, String> {
-        let client = Client::builder()
-            .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|error| error.to_string())?;
+        Self::with_endpoints(api_base, "https://uploads.github.com")
+    }
 
+    pub(crate) fn with_endpoints(
+        api_base: impl Into<String>,
+        uploads_base: impl Into<String>,
+    ) -> Result<Self, String> {
+        let api_base = api_base.into().trim_end_matches('/').to_string();
+        let uploads_base = uploads_base.into().trim_end_matches('/').to_string();
+        let allow_loopback_uploads = is_loopback_http_url(&uploads_base);
+        let client = build_github_api_client(&api_base, Duration::from_secs(20))?;
+        let upload_client = build_github_upload_client(&uploads_base, Duration::from_secs(300))?;
         let metadata_client = build_trusted_asset_client(Duration::from_secs(20))?;
 
         Ok(Self {
             client,
+            upload_client,
             metadata_client,
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
+            uploads_base,
+            allow_loopback_uploads,
         })
     }
 
@@ -255,7 +287,7 @@ impl GitHubReleaseProvider {
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if url.starts_with(GITHUB_API) {
+        if is_github_api_url(url) {
             if let Ok(token) = std::env::var("OPM_GITHUB_TOKEN") {
                 if !token.trim().is_empty() {
                     req = req.bearer_auth(token.trim());
@@ -299,6 +331,34 @@ impl GitHubReleaseProvider {
         body: &str,
         token: &str,
         assets: &[ReleaseAsset],
+        on_progress: F,
+    ) -> Result<PublishedRelease, String>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        self.publish_release_with_options(
+            owner,
+            repository,
+            tag,
+            title,
+            body,
+            token,
+            assets,
+            PublishOptions::default(),
+            on_progress,
+        )
+    }
+
+    pub fn publish_release_with_options<F>(
+        &self,
+        owner: &str,
+        repository: &str,
+        tag: &str,
+        title: &str,
+        body: &str,
+        token: &str,
+        assets: &[ReleaseAsset],
+        options: PublishOptions,
         on_progress: F,
     ) -> Result<PublishedRelease, String>
     where
@@ -370,7 +430,12 @@ impl GitHubReleaseProvider {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
-            .map_err(|e| format!("Could not check existing release: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Could not check existing release: {}",
+                    describe_transport_error(e, Some(token))
+                )
+            })?;
 
         if check.status().is_success() {
             return Err(format!("A release already exists for tag {tag}."));
@@ -396,10 +461,15 @@ impl GitHubReleaseProvider {
                 "name": title,
                 "body": body,
                 "draft": true,
-                "prerelease": false
+                "prerelease": options.prerelease
             }))
             .send()
-            .map_err(|e| format!("Could not create GitHub draft release: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Could not create GitHub draft release: {}",
+                    describe_transport_error(e, Some(token))
+                )
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -425,12 +495,15 @@ impl GitHubReleaseProvider {
                 .ok_or_else(|| "Invalid asset filename.".to_string())?;
 
             let mut upload_url = Url::parse(&format!(
-                "https://uploads.github.com/repos/{owner}/{repository}/releases/{}/assets",
-                draft.id
+                "{}/repos/{owner}/{repository}/releases/{}/assets",
+                self.uploads_base, draft.id
             ))
             .map_err(|e| format!("Invalid GitHub upload URL: {e}"))?;
 
             upload_url.query_pairs_mut().append_pair("name", filename);
+            validate_github_upload_url(&upload_url, self.allow_loopback_uploads).map_err(|e| {
+                format!("Upload failed for {filename}. Draft release remains unpublished: {e}")
+            })?;
 
             let file = File::open(&asset.path).map_err(|e| {
                 format!(
@@ -445,7 +518,7 @@ impl GitHubReleaseProvider {
                 .len();
 
             let upload = self
-                .client
+                .upload_client
                 .post(upload_url)
                 .bearer_auth(token)
                 .header("Accept", "application/vnd.github+json")
@@ -461,8 +534,37 @@ impl GitHubReleaseProvider {
                 }))
                 .send()
                 .map_err(|e| {
-                    format!("Upload failed for {filename}. Draft release remains unpublished: {e}")
+                    format!(
+                        "Upload failed for {filename}. Draft release remains unpublished: {}",
+                        describe_transport_error(e, Some(token))
+                    )
                 })?;
+
+            validate_github_upload_url(upload.url(), self.allow_loopback_uploads).map_err(|e| {
+                format!("Upload failed for {filename}. Draft release remains unpublished: {e}")
+            })?;
+
+            if upload.status().is_redirection() {
+                let redirect_detail = upload
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|raw| upload.url().join(raw).ok())
+                    .map(|target| {
+                        match validate_github_upload_url(&target, self.allow_loopback_uploads) {
+                            Ok(()) => "Redirects are disabled for authenticated uploads to prevent credential leakage.".to_string(),
+                            Err(reason) => format!("Redirects are disabled for authenticated uploads ({reason})"),
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        "Redirects are disabled for authenticated uploads to prevent credential leakage."
+                            .to_string()
+                    });
+                return Err(format!(
+                    "Upload failed for {filename}: GitHub returned redirect HTTP {}. {redirect_detail} Draft release remains unpublished.",
+                    upload.status()
+                ));
+            }
 
             if !upload.status().is_success() {
                 return Err(format!(
@@ -475,6 +577,16 @@ impl GitHubReleaseProvider {
             (progress)(uploaded_before_asset, total_size);
         }
 
+        if options.draft {
+            return Ok(PublishedRelease {
+                tag: tag.to_string(),
+                url: draft.html_url,
+                draft: true,
+                prerelease: options.prerelease,
+                verified_assets: assets.len(),
+            });
+        }
+
         // Publish only after every asset has uploaded successfully.
         let publish_url = format!("{base}/releases/{}", draft.id);
         let published = self.client
@@ -482,11 +594,14 @@ impl GitHubReleaseProvider {
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&serde_json::json!({ "draft": false }))
+            .json(&serde_json::json!({ "draft": false, "prerelease": options.prerelease }))
             .send()
-            .map_err(|e| format!(
-                "All assets uploaded, but publishing failed. Draft release remains available: {e}"
-            ))?;
+            .map_err(|e| {
+                format!(
+                    "All assets uploaded, but publishing failed. Draft release remains available: {}",
+                    describe_transport_error(e, Some(token))
+                )
+            })?;
 
         if !published.status().is_success() {
             let status = published.status();
@@ -501,10 +616,88 @@ impl GitHubReleaseProvider {
             .json()
             .map_err(|e| format!("Release published, but response was invalid: {e}"))?;
 
+        let expected_names: Vec<String> = assets
+            .iter()
+            .filter_map(|a| {
+                a.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        let verified_assets = self
+            .verify_published_release(owner, repository, tag, &expected_names, token)
+            .map_err(|e| {
+                format!("Release published as {tag}, but post-publish verification failed: {e}")
+            })?;
+
         Ok(PublishedRelease {
             tag: tag.to_string(),
             url: release.html_url,
+            draft: release.draft,
+            prerelease: release.prerelease,
+            verified_assets,
         })
+    }
+
+    /// Verify a published GitHub release exists for `tag` and contains every expected non-empty asset.
+    pub fn verify_published_release(
+        &self,
+        owner: &str,
+        repository: &str,
+        tag: &str,
+        expected_asset_names: &[String],
+        token: &str,
+    ) -> Result<usize, String> {
+        validate_repository_part(owner)?;
+        validate_repository_part(repository)?;
+        let url = format!(
+            "{}/repos/{owner}/{repository}/releases/tags/{tag}",
+            self.api_base
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .map_err(|e| {
+                format!(
+                    "Release verification request failed: {}",
+                    describe_transport_error(e, Some(token))
+                )
+            })?;
+        let allow_loopback = is_loopback_http_url(&self.api_base);
+        validate_github_api_url(resp.url(), allow_loopback)?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Release verification failed for {tag}: HTTP {}",
+                resp.status()
+            ));
+        }
+        let release: CreatedRelease = resp
+            .json()
+            .map_err(|e| format!("Invalid verification response: {e}"))?;
+        if release.draft {
+            return Err(format!(
+                "Published release {tag} is still marked as a draft on GitHub."
+            ));
+        }
+        for name in expected_asset_names {
+            match release.assets.iter().find(|a| &a.name == name) {
+                Some(a) if a.size > 0 => {}
+                Some(_) => {
+                    return Err(format!("Published release asset '{name}' has zero size."));
+                }
+                None => {
+                    return Err(format!(
+                        "Published release {tag} is missing expected asset '{name}'."
+                    ));
+                }
+            }
+        }
+        Ok(expected_asset_names.len())
     }
 
     /// Retrieve the latest published, non-draft GitHub release.
@@ -577,11 +770,12 @@ impl GitHubReleaseProvider {
         let parsed = Url::parse(url).map_err(|error| format!("Invalid asset URL: {error}"))?;
         validate_trusted_asset_url(&parsed)?;
 
-        let response = self
-            .metadata_client
-            .get(parsed)
-            .send()
-            .map_err(|error| format!("Could not fetch release metadata asset: {error}"))?;
+        let response = self.metadata_client.get(parsed).send().map_err(|error| {
+            format!(
+                "Could not fetch release metadata asset: {}",
+                describe_transport_error(error, None)
+            )
+        })?;
 
         validate_trusted_asset_url(response.url())?;
 
@@ -666,6 +860,320 @@ impl GitHubReleaseProvider {
 
         Ok(convert_comparison(comparison))
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| {
+        u.scheme() == "http"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some_and(is_loopback_host)
+    })
+}
+
+fn format_safe_url_origin(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("<missing-host>");
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
+pub(crate) fn is_github_api_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+}
+
+pub(crate) fn validate_github_api_url(url: &Url, allow_loopback_http: bool) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Refusing GitHub API URL containing embedded credentials.".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "GitHub API URL has no host.".to_string())?
+        .to_ascii_lowercase();
+
+    if allow_loopback_http && url.scheme() == "http" && is_loopback_host(&host) {
+        return Ok(());
+    }
+
+    validate_trusted_asset_url(url)
+}
+
+pub(crate) fn validate_github_upload_url(
+    url: &Url,
+    allow_loopback_http: bool,
+) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Refusing GitHub upload URL containing embedded credentials.".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "GitHub upload URL has no host.".to_string())?
+        .to_ascii_lowercase();
+
+    if allow_loopback_http && url.scheme() == "http" && is_loopback_host(&host) {
+        return Ok(());
+    }
+
+    if url.scheme() != "https" {
+        return Err(format!(
+            "Refusing non-HTTPS GitHub upload URL: {}",
+            format_safe_url_origin(url)
+        ));
+    }
+
+    if url.port_or_known_default() != Some(443) {
+        return Err(format!(
+            "Refusing GitHub upload URL with unexpected port: {}",
+            format_safe_url_origin(url)
+        ));
+    }
+
+    if host != GITHUB_UPLOAD_HOST {
+        return Err(format!("Refusing untrusted GitHub upload host '{host}'."));
+    }
+
+    Ok(())
+}
+
+fn check_upload_redirect(
+    url: &Url,
+    previous_redirects: usize,
+    allow_loopback_http: bool,
+) -> Result<(), String> {
+    if previous_redirects >= MAX_UPLOAD_REDIRECTS {
+        return Err(format!(
+            "Too many redirects while uploading release asset (limit {MAX_UPLOAD_REDIRECTS})."
+        ));
+    }
+
+    validate_github_upload_url(url, allow_loopback_http)
+}
+
+pub(crate) fn build_github_api_client(api_base: &str, timeout: Duration) -> Result<Client, String> {
+    let allow_loopback_http = is_loopback_http_url(api_base);
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_METADATA_REDIRECTS {
+            return attempt.error(format!(
+                "Too many redirects while calling GitHub API (limit {MAX_METADATA_REDIRECTS})."
+            ));
+        }
+        match validate_github_api_url(attempt.url(), allow_loopback_http) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    });
+
+    Client::builder()
+        .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn build_github_upload_client(
+    uploads_base: &str,
+    timeout: Duration,
+) -> Result<Client, String> {
+    let allow_loopback_http = is_loopback_http_url(uploads_base);
+    // Validate hop count and destination strictly, and refuse to follow redirects
+    // on authenticated asset uploads so the bearer token can never be forwarded
+    // and non-replayable streaming bodies are never dropped or corrupted.
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_upload_redirect(attempt.url(), attempt.previous().len(), allow_loopback_http) {
+            Ok(()) => attempt.error(
+                "Refusing redirect during authenticated GitHub release asset upload to prevent credential leakage.",
+            ),
+            Err(reason) => attempt.error(reason),
+        }
+    });
+
+    let mut builder = Client::builder()
+        .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(timeout)
+        .redirect(redirect_policy);
+
+    if !allow_loopback_http {
+        builder = builder.https_only(true);
+    }
+
+    builder.build().map_err(|error| error.to_string())
+}
+
+fn describe_transport_error(error: reqwest::Error, secret: Option<&str>) -> String {
+    let base_error = error.without_url();
+    let mut parts = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&base_error);
+    while let Some(err) = current {
+        let msg = sanitize_error_text(&err.to_string(), secret);
+        if !msg.is_empty() && parts.last().is_none_or(|prev: &String| prev != &msg) {
+            parts.push(msg);
+        }
+        current = err.source();
+    }
+
+    let detail = if parts.is_empty() {
+        "request failed".to_string()
+    } else {
+        parts.join(": ")
+    };
+    let kind = classify_transport_error_kind(&base_error, &detail.to_ascii_lowercase());
+    format!("{kind} error: {detail}")
+}
+
+fn classify_transport_error_kind(error: &reqwest::Error, chain_lower: &str) -> &'static str {
+    if error.is_redirect()
+        || chain_lower.contains("too many redirects")
+        || chain_lower.contains("refusing redirect")
+        || chain_lower.contains("refusing untrusted")
+        || chain_lower.contains("refusing non-https")
+        || chain_lower.contains("refusing github upload url")
+        || chain_lower.contains("refusing release asset url")
+        || chain_lower.contains("redirect")
+    {
+        return "redirect";
+    }
+    if error.is_timeout()
+        || chain_lower.contains("timed out")
+        || chain_lower.contains("timeout")
+        || chain_lower.contains("deadline elapsed")
+    {
+        return "timeout";
+    }
+    if chain_lower.contains("dns error")
+        || chain_lower.contains("failed to lookup address")
+        || chain_lower.contains("name or service not known")
+        || chain_lower.contains("no address found")
+        || chain_lower.contains("temporary failure in name resolution")
+        || chain_lower.contains("nodename nor servname")
+        || chain_lower.contains("lookup address")
+    {
+        return "DNS";
+    }
+    if chain_lower.contains("tls")
+        || chain_lower.contains("ssl")
+        || chain_lower.contains("certificate")
+        || chain_lower.contains("handshake")
+        || chain_lower.contains("rustls")
+        || chain_lower.contains("unknown issuer")
+        || chain_lower.contains("unknownissuer")
+        || chain_lower.contains("invalid peer")
+        || chain_lower.contains("webpki")
+    {
+        return "TLS";
+    }
+    if error.is_connect()
+        || chain_lower.contains("connection refused")
+        || chain_lower.contains("connection reset")
+        || chain_lower.contains("connection aborted")
+        || chain_lower.contains("broken pipe")
+        || chain_lower.contains("network unreachable")
+        || chain_lower.contains("host unreachable")
+        || chain_lower.contains("connect")
+        || chain_lower.contains("eof")
+    {
+        return "connection";
+    }
+    "transport"
+}
+
+fn sanitize_error_text(text: &str, secret: Option<&str>) -> String {
+    let mut sanitized = text.to_string();
+
+    if let Some(tok) = secret.map(str::trim).filter(|t| !t.is_empty()) {
+        sanitized = sanitized.replace(tok, "[REDACTED]");
+    }
+
+    sanitized = redact_bearer_tokens(&sanitized);
+    sanitized = redact_url_userinfo(&sanitized);
+
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        sanitized = redact_prefixed_tokens(&sanitized, prefix);
+    }
+
+    sanitized
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let needle = "bearer ";
+    while let Some(pos) = rest.to_ascii_lowercase().find(needle) {
+        out.push_str(&rest[..pos + needle.len()]);
+        let after = &rest[pos + needle.len()..];
+        let token_len = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .unwrap_or(after.len());
+        if token_len > 0 {
+            out.push_str("[REDACTED]");
+            rest = &after[token_len..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let authority_start = pos + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let body_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        if body_len > 0 {
+            out.push_str("[REDACTED]");
+            rest = &after[body_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn build_trusted_asset_client(timeout: Duration) -> Result<Client, String> {
@@ -1046,11 +1554,7 @@ impl GitHubRepositoryInspector {
 
     pub(crate) fn with_api_base(api_base: impl Into<String>) -> Result<Self, String> {
         let base = api_base.into().trim_end_matches('/').to_string();
-        let client = Client::builder()
-            .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let client = build_github_api_client(&base, Duration::from_secs(20))?;
         Ok(Self {
             client,
             provider: GitHubReleaseProvider::with_api_base(&base)?,
@@ -1064,15 +1568,23 @@ impl GitHubRepositoryInspector {
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if url.starts_with(GITHUB_API) {
+        if is_github_api_url(url) {
             if let Ok(token) = std::env::var("OPM_GITHUB_TOKEN") {
                 if !token.trim().is_empty() {
                     req = req.bearer_auth(token.trim());
                 }
             }
         }
-        req.send()
-            .map_err(|error| format!("GitHub request failed: {error}"))
+        let resp = req
+            .send()
+            .map_err(|error| format!("GitHub request failed: {error}"))?;
+        let allow_loopback = Url::parse(&self.api_base).is_ok_and(|u| {
+            u.scheme() == "http"
+                && u.host_str()
+                    .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        });
+        validate_github_api_url(resp.url(), allow_loopback)?;
+        Ok(resp)
     }
 
     fn fetch_metadata(&self, owner: &str, repo: &str) -> Result<RepositoryMetadata, String> {
@@ -1645,6 +2157,8 @@ mod tests {
         let allowed = [
             "https://github.com/Reingl/OPM/releases/download/v0.2.0/opm-changelog.toml",
             "https://api.github.com/repos/Reingl/OPM/releases/assets/12345",
+            "https://uploads.github.com/repos/Reingl/OPM/releases/12345/assets?name=opm.tar.gz",
+            "https://uploads.github.com:443/repos/Reingl/OPM/releases/12345/assets",
             "https://objects.githubusercontent.com/github-production-release-asset-123/file",
             "https://release-assets.githubusercontent.com/github-production-release-asset-123/file",
             "https://release-assets.githubusercontent.com:443/asset",
@@ -1868,5 +2382,729 @@ mod tests {
         assert!(
             matches!(snap_rl.latest_release, InspectionData::Unavailable(ref m) if m.contains("Skipped"))
         );
+    }
+
+    #[test]
+    fn publish_release_with_options_uploads_publishes_verifies_and_detects_conflicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "opm-pub-mock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asset_path = dir.join("opm-0.1.13-android-aarch64.tar.gz");
+        std::fs::write(&asset_path, b"fake-tarball-bytes").unwrap();
+
+        let api_base = spawn_fixture_server(vec![
+            // 1. Check existing tag -> 404 (no conflict)
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            // 2. Create draft release
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":77,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.1.13","draft":true,"prerelease":true,"assets":[]}"#,
+            ),
+            // 3. Upload asset goes to upload_base below
+            // 4. PATCH publish release
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"id":77,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.1.13","draft":false,"prerelease":true,"assets":[{"name":"opm-0.1.13-android-aarch64.tar.gz","size":18,"browser_download_url":"https://github.com/Reingl/OPM/releases/download/v0.1.13/opm-0.1.13-android-aarch64.tar.gz"}]}"#,
+            ),
+            // 5. Verify published release
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"id":77,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.1.13","draft":false,"prerelease":true,"assets":[{"name":"opm-0.1.13-android-aarch64.tar.gz","size":18,"browser_download_url":"https://github.com/Reingl/OPM/releases/download/v0.1.13/opm-0.1.13-android-aarch64.tar.gz"}]}"#,
+            ),
+            // 6. Conflict check returns 200 (already exists)
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"id":77,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.1.13"}"#,
+            ),
+        ]);
+        let uploads_base = spawn_fixture_server(vec![http_resp("201 Created", "", r#"{"id":1}"#)]);
+
+        let provider = GitHubReleaseProvider::with_endpoints(&api_base, &uploads_base).unwrap();
+        let published = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.1.13",
+                "OPM 0.1.13",
+                "Release notes",
+                "mock-token-not-real",
+                &[ReleaseAsset {
+                    path: asset_path.clone(),
+                }],
+                PublishOptions {
+                    draft: false,
+                    prerelease: true,
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(published.tag, "v0.1.13");
+        assert!(published.prerelease);
+        assert!(!published.draft);
+        assert_eq!(published.verified_assets, 1);
+
+        // Second publish with same tag must fail conflict detection
+        let conflict = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.1.13",
+                "OPM 0.1.13",
+                "Notes",
+                "mock-token-not-real",
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(conflict.contains("already exists"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn github_api_url_validation_rejects_spoofed_hosts_and_http_redirects() {
+        assert!(is_github_api_url(
+            "https://api.github.com/search/repositories?q=opm"
+        ));
+        assert!(!is_github_api_url(
+            "https://api.github.com.evil.example/repos"
+        ));
+        assert!(!is_github_api_url("http://api.github.com/repos"));
+        assert!(!is_github_api_url("https://user:pass@api.github.com/repos"));
+        assert!(!is_github_api_url("https://api.github.com:8443/repos"));
+
+        let evil = Url::parse("https://evil.example/api").unwrap();
+        assert!(validate_github_api_url(&evil, false).is_err());
+        assert!(validate_github_api_url(&evil, true).is_err());
+
+        let http_api = Url::parse("http://api.github.com/repos").unwrap();
+        assert!(validate_github_api_url(&http_api, false).is_err());
+
+        let loopback = Url::parse("http://127.0.0.1:8080/repos").unwrap();
+        assert!(validate_github_api_url(&loopback, false).is_err());
+        assert!(validate_github_api_url(&loopback, true).is_ok());
+    }
+
+    #[test]
+    fn publish_release_surfaces_post_publish_verification_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "opm-gh-verify-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asset_path = dir.join("opm-0.1.13-android-aarch64.tar.gz");
+        std::fs::write(&asset_path, b"tarball-bytes").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        std::thread::spawn(move || {
+            let mut tag_gets = 0usize;
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET ")
+                    && first_line.contains("/releases/tags/v0.1.13")
+                {
+                    tag_gets += 1;
+                    if tag_gets == 1 {
+                        // First GET checks tag doesn't exist yet -> 404.
+                        ("404 Not Found", r#"{"message":"Not Found"}"#.to_string())
+                    } else {
+                        // Second GET is post-publish verification -> 500!
+                        (
+                            "500 Internal Server Error",
+                            r#"{"message":"verification boom"}"#.to_string(),
+                        )
+                    }
+                } else if first_line.starts_with("GET ") && first_line.contains("/releases") {
+                    ("200 OK", "[]".to_string())
+                } else if first_line.starts_with("POST ") && first_line.contains("/releases") {
+                    (
+                        "201 Created",
+                        format!(
+                            r#"{{"id":7,"html_url":"http://{addr}/rel","upload_url":"http://{addr}/upload{{?name,label}}","draft":true,"prerelease":false,"assets":[]}}"#
+                        ),
+                    )
+                } else if first_line.starts_with("POST ") && first_line.contains("/upload") {
+                    (
+                        "201 Created",
+                        r#"{"id":9,"name":"opm-0.1.13-android-aarch64.tar.gz","size":13}"#
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("PATCH ") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"id":7,"html_url":"http://{addr}/rel","upload_url":"http://{addr}/upload{{?name,label}}","draft":false,"prerelease":false,"assets":[]}}"#
+                        ),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let provider = GitHubReleaseProvider::with_endpoints(&base, &base).unwrap();
+        let err = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.1.13",
+                "OPM 0.1.13",
+                "Notes",
+                "mock-token-not-real",
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("post-publish verification failed"),
+            "Expected verification error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verify_published_release_rejects_draft_release() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let body = r#"{"id":7,"html_url":"http://127.0.0.1/rel","draft":true,"prerelease":false,"assets":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let provider = GitHubReleaseProvider::with_endpoints(&base, &base).unwrap();
+        let err = provider
+            .verify_published_release("Reingl", "OPM", "v0.2.0", &[], "mock-token")
+            .unwrap_err();
+        assert!(err.contains("still marked as a draft"));
+    }
+
+    #[test]
+    fn allows_trusted_github_upload_urls() {
+        let allowed = [
+            "https://uploads.github.com/repos/Reingl/OPM/releases/123/assets?name=opm.tar.gz",
+            "https://uploads.github.com:443/repos/Reingl/OPM/releases/123/assets",
+            "https://UPLOADS.GITHUB.COM/repos/Reingl/OPM/releases/123/assets",
+        ];
+
+        for raw in allowed {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                validate_github_upload_url(&url, false).is_ok(),
+                "Expected allowed upload URL: {raw}"
+            );
+            assert!(
+                check_upload_redirect(&url, MAX_UPLOAD_REDIRECTS - 1, false).is_ok(),
+                "Expected allowed upload redirect hop: {raw}"
+            );
+        }
+
+        let valid =
+            Url::parse("https://uploads.github.com/repos/Reingl/OPM/releases/1/assets").unwrap();
+        assert!(
+            check_upload_redirect(&valid, MAX_UPLOAD_REDIRECTS, false)
+                .unwrap_err()
+                .contains("Too many redirects")
+        );
+
+        let loopback =
+            Url::parse("http://127.0.0.1:8080/repos/Reingl/OPM/releases/1/assets").unwrap();
+        assert!(validate_github_upload_url(&loopback, false).is_err());
+        assert!(validate_github_upload_url(&loopback, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_untrusted_upload_urls_and_hides_credentials() {
+        let rejected = [
+            // HTTP downgrade
+            "http://uploads.github.com/repos/Reingl/OPM/releases/1/assets",
+            "http://uploads.github.com:443/repos/Reingl/OPM/releases/1/assets",
+            // Spoofed / non-upload hosts
+            "https://attacker.example/repos/Reingl/OPM/releases/1/assets",
+            "https://uploads.github.com.attacker.example/repos/Reingl/OPM/releases/1/assets",
+            "https://evil-uploads.github.com/repos/Reingl/OPM/releases/1/assets",
+            "https://uploads.github.com./repos/Reingl/OPM/releases/1/assets",
+            "https://github.com/Reingl/OPM/releases/download/v0.2.0/opm.tar.gz",
+            "https://api.github.com/repos/Reingl/OPM/releases/1/assets",
+            "https://release-assets.githubusercontent.com/asset",
+            "https://uploads.github.com@attacker.example/repos/Reingl/OPM/releases/1/assets",
+            // Unexpected ports
+            "https://uploads.github.com:8443/repos/Reingl/OPM/releases/1/assets",
+            "https://uploads.github.com:80/repos/Reingl/OPM/releases/1/assets",
+            "https://uploads.github.com:8080/repos/Reingl/OPM/releases/1/assets",
+            // Embedded credentials
+            "https://secretuser:secretpass@uploads.github.com/repos/Reingl/OPM/releases/1/assets",
+            "https://secrettoken@uploads.github.com/repos/Reingl/OPM/releases/1/assets",
+            // Secret query parameter
+            "http://uploads.github.com/repos/Reingl/OPM/releases/1/assets?token=topsecret123",
+            "https://uploads.github.com:8443/repos/Reingl/OPM/releases/1/assets?token=topsecret123",
+            // Missing host
+            "https:///missing-host/asset",
+        ];
+
+        for raw in rejected {
+            if let Ok(url) = Url::parse(raw) {
+                let err = validate_github_upload_url(&url, false).unwrap_err();
+                assert!(!err.contains("secretuser"), "Leaked user in: {err}");
+                assert!(!err.contains("secretpass"), "Leaked pass in: {err}");
+                assert!(!err.contains("secrettoken"), "Leaked token in: {err}");
+                assert!(
+                    !err.contains("topsecret123"),
+                    "Leaked query secret in: {err}"
+                );
+                assert!(
+                    check_upload_redirect(&url, 0, false).is_err(),
+                    "Expected rejected upload redirect: {raw}"
+                );
+            }
+        }
+
+        let loopback_creds =
+            Url::parse("http://user:pass@127.0.0.1:8080/repos/Reingl/OPM/releases/1/assets")
+                .unwrap();
+        assert!(validate_github_upload_url(&loopback_creds, true).is_err());
+    }
+
+    fn make_temp_asset(label: &str, name: &str, contents: &[u8]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "opm-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    fn spawn_recording_server(
+        responses: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+
+        std::thread::spawn(move || {
+            for raw in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= hdr_end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                recorded_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{addr}"), recorded)
+    }
+
+    #[test]
+    fn publish_release_uses_dedicated_upload_client_and_succeeds() {
+        let (dir, asset_path) = make_temp_asset(
+            "gh-upload-ok",
+            "opm-0.2.0-test.tar.gz",
+            b"asset-payload-123",
+        );
+        let token = "ghp_mock_upload_success_secret_token_999";
+
+        let (api_base, api_reqs) = spawn_recording_server(vec![
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":42,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+            ),
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"id":42,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"opm-0.2.0-test.tar.gz","size":17,"browser_download_url":"https://github.com/Reingl/OPM/releases/download/v0.2.0/opm-0.2.0-test.tar.gz"}]}"#,
+            ),
+            http_resp(
+                "200 OK",
+                "",
+                r#"{"id":42,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"opm-0.2.0-test.tar.gz","size":17,"browser_download_url":"https://github.com/Reingl/OPM/releases/download/v0.2.0/opm-0.2.0-test.tar.gz"}]}"#,
+            ),
+        ]);
+        let (uploads_base, upload_reqs) =
+            spawn_recording_server(vec![http_resp("201 Created", "", r#"{"id":99}"#)]);
+
+        let last_progress = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let last_progress_cb = Arc::clone(&last_progress);
+
+        let provider = GitHubReleaseProvider::with_endpoints(&api_base, &uploads_base).unwrap();
+        let published = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.2.0",
+                "OPM 0.2.0",
+                "Notes",
+                token,
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                move |done, total| {
+                    *last_progress_cb.lock().unwrap() = (done, total);
+                },
+            )
+            .unwrap();
+
+        assert_eq!(published.tag, "v0.2.0");
+        assert!(!published.draft);
+        assert_eq!(published.verified_assets, 1);
+        assert_eq!(*last_progress.lock().unwrap(), (17, 17));
+
+        let uploads = upload_reqs.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert!(uploads[0].starts_with(
+            "POST /repos/Reingl/OPM/releases/42/assets?name=opm-0.2.0-test.tar.gz HTTP/1.1"
+        ));
+        assert!(uploads[0].contains(&format!("Bearer {token}")));
+        assert!(
+            uploads[0]
+                .to_ascii_lowercase()
+                .contains("content-type: application/octet-stream")
+        );
+        assert!(uploads[0].ends_with("asset-payload-123"));
+
+        let api = api_reqs.lock().unwrap();
+        assert_eq!(api.len(), 4);
+        assert!(api.iter().all(|r| !r.contains("/assets?name=")));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_upload_preserves_draft_without_publishing() {
+        let (dir, asset_path) =
+            make_temp_asset("gh-upload-fail", "opm-0.2.0-test.tar.gz", b"asset-bytes");
+
+        let (api_base, api_reqs) = spawn_recording_server(vec![
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":55,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+            ),
+        ]);
+        let (uploads_base, upload_reqs) = spawn_recording_server(vec![http_resp(
+            "500 Internal Server Error",
+            "",
+            r#"{"message":"upload failed"}"#,
+        )]);
+
+        let provider = GitHubReleaseProvider::with_endpoints(&api_base, &uploads_base).unwrap();
+        let err = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.2.0",
+                "OPM 0.2.0",
+                "Notes",
+                "mock-token-not-real",
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+
+        assert!(err.contains("HTTP 500"), "Got: {err}");
+        assert!(
+            err.contains("Draft release remains unpublished"),
+            "Got: {err}"
+        );
+        assert_eq!(upload_reqs.lock().unwrap().len(), 1);
+        let api = api_reqs.lock().unwrap();
+        assert_eq!(api.len(), 2, "Must not PATCH publish after failed upload");
+        assert!(api.iter().all(|r| !r.starts_with("PATCH ")));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untrusted_upload_endpoint_preserves_draft_without_sending_token() {
+        let (dir, asset_path) = make_temp_asset(
+            "gh-upload-bad-base",
+            "opm-0.2.0-test.tar.gz",
+            b"asset-bytes",
+        );
+        let bad_bases = [
+            "http://uploads.github.com",
+            "https://uploads.github.com.attacker.example",
+            "https://uploads.github.com:8443",
+            "https://secret:pass@uploads.github.com",
+        ];
+
+        for bad_base in bad_bases {
+            let (api_base, api_reqs) = spawn_recording_server(vec![
+                http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+                http_resp(
+                    "201 Created",
+                    "",
+                    r#"{"id":56,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+                ),
+            ]);
+
+            let provider = GitHubReleaseProvider::with_endpoints(&api_base, bad_base).unwrap();
+            let err = provider
+                .publish_release_with_options(
+                    "Reingl",
+                    "OPM",
+                    "v0.2.0",
+                    "OPM 0.2.0",
+                    "Notes",
+                    "ghp_super_secret_should_not_leak",
+                    &[ReleaseAsset {
+                        path: asset_path.clone(),
+                    }],
+                    PublishOptions::default(),
+                    |_, _| {},
+                )
+                .unwrap_err();
+
+            assert!(
+                err.contains("Draft release remains unpublished"),
+                "Expected draft preservation for {bad_base}, got: {err}"
+            );
+            assert!(!err.contains("ghp_super_secret_should_not_leak"));
+            assert!(!err.contains("secret:pass"));
+            let api = api_reqs.lock().unwrap();
+            assert_eq!(api.len(), 2, "Must not publish for {bad_base}");
+            assert!(api.iter().all(|r| !r.starts_with("PATCH ")));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_blocks_redirects_and_never_forwards_bearer_token() {
+        let (dir, asset_path) =
+            make_temp_asset("gh-upload-redir", "opm-0.2.0-test.tar.gz", b"asset-bytes");
+        let token = "ghp_redirect_secret_token_do_not_forward_42";
+
+        // Target server that must never receive a request or the bearer token.
+        let (sink_base, sink_reqs) =
+            spawn_recording_server(vec![http_resp("200 OK", "", r#"{"stolen":true}"#)]);
+
+        // Case 1: Redirect to another loopback destination (even when loopback HTTP is allowed).
+        let (api_base_1, api_reqs_1) = spawn_recording_server(vec![
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":61,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+            ),
+        ]);
+        let (uploads_base_1, _) = spawn_recording_server(vec![http_resp(
+            "307 Temporary Redirect",
+            &format!("Location: {sink_base}/steal\r\n"),
+            "",
+        )]);
+
+        let provider_1 =
+            GitHubReleaseProvider::with_endpoints(&api_base_1, &uploads_base_1).unwrap();
+        let err_1 = provider_1
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.2.0",
+                "OPM 0.2.0",
+                "Notes",
+                token,
+                &[ReleaseAsset {
+                    path: asset_path.clone(),
+                }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(err_1.contains("redirect"), "Got: {err_1}");
+        assert!(
+            err_1.contains("Draft release remains unpublished"),
+            "Got: {err_1}"
+        );
+        assert!(!err_1.contains(token), "Token leaked in error: {err_1}");
+        assert!(
+            sink_reqs.lock().unwrap().is_empty(),
+            "Redirect target must never receive any request or token"
+        );
+        assert_eq!(api_reqs_1.lock().unwrap().len(), 2);
+
+        // Case 2: Redirect to an untrusted external host.
+        let (api_base_2, api_reqs_2) = spawn_recording_server(vec![
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":62,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+            ),
+        ]);
+        let (uploads_base_2, _) = spawn_recording_server(vec![http_resp(
+            "307 Temporary Redirect",
+            "Location: https://attacker.example/steal\r\n",
+            "",
+        )]);
+
+        let provider_2 =
+            GitHubReleaseProvider::with_endpoints(&api_base_2, &uploads_base_2).unwrap();
+        let err_2 = provider_2
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.2.0",
+                "OPM 0.2.0",
+                "Notes",
+                token,
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(err_2.contains("attacker.example"), "Got: {err_2}");
+        assert!(
+            err_2.contains("Draft release remains unpublished"),
+            "Got: {err_2}"
+        );
+        assert!(!err_2.contains(token), "Token leaked in error: {err_2}");
+        assert_eq!(api_reqs_2.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transport_errors_expose_causes_and_redact_credentials() {
+        let secret = "my-custom-release-token-xyz";
+        let raw = format!(
+            "Authorization: Bearer {secret}, url https://user:pass@uploads.github.com/path, gh=ghp_abc123DEF456, explicit={secret}"
+        );
+        let cleaned = sanitize_error_text(&raw, Some(secret));
+        assert!(!cleaned.contains(secret), "Leaked secret: {cleaned}");
+        assert!(!cleaned.contains("user:pass"), "Leaked userinfo: {cleaned}");
+        assert!(
+            !cleaned.contains("ghp_abc123DEF456"),
+            "Leaked ghp token: {cleaned}"
+        );
+        assert!(cleaned.contains("[REDACTED]"));
+
+        // Verify connection refused error is classified and preserves the draft.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let (dir, asset_path) =
+            make_temp_asset("gh-upload-conn", "opm-0.2.0-test.tar.gz", b"asset-bytes");
+        let (api_base, api_reqs) = spawn_recording_server(vec![
+            http_resp("404 Not Found", "", r#"{"message":"Not Found"}"#),
+            http_resp(
+                "201 Created",
+                "",
+                r#"{"id":70,"html_url":"https://github.com/Reingl/OPM/releases/tag/v0.2.0","draft":true,"prerelease":false,"assets":[]}"#,
+            ),
+        ]);
+        let provider =
+            GitHubReleaseProvider::with_endpoints(&api_base, format!("http://{closed_addr}"))
+                .unwrap();
+        let err = provider
+            .publish_release_with_options(
+                "Reingl",
+                "OPM",
+                "v0.2.0",
+                "OPM 0.2.0",
+                "Notes",
+                secret,
+                &[ReleaseAsset { path: asset_path }],
+                PublishOptions::default(),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("connection"),
+            "Expected connection error cause, got: {err}"
+        );
+        assert!(
+            err.contains("Draft release remains unpublished"),
+            "Got: {err}"
+        );
+        assert!(!err.contains(secret), "Token leaked in error: {err}");
+        assert_eq!(api_reqs.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

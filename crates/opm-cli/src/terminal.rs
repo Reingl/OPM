@@ -137,14 +137,31 @@ impl TerminalCaps {
         }
     }
 
-    // PlayStation 1-4 inspired nocturnal console palette:
-    // muted slate/cobalt borders, luminous cool-silver accents, disciplined status tones.
+    // PlayStation 1-4 inspired nocturnal console palette with customizable themes:
+    // - "console": cool cobalt/slate borders, luminous ice-silver accents (default)
+    // - "abyss":   deep eerie midnight-teal borders, pale spectral accents
+    // - "phosphor": warm CRT amber/sage monochrome chrome
+    // - "minimal": quiet restrained graphite chrome
+    // - "mono":    color disabled (handled in TerminalCaps::detect)
+    // Semantic status tones (ok/warn/err/recovery/crimson) remain distinct across all themes.
     fn border(&self, text: &str) -> String {
-        self.paint("38;5;67", text)
+        let code = match ui_settings().theme.as_str() {
+            "abyss" => "38;5;30",
+            "phosphor" => "38;5;136",
+            "minimal" => "38;5;242",
+            _ => "38;5;67",
+        };
+        self.paint(code, text)
     }
 
     fn accent(&self, text: &str) -> String {
-        self.paint("1;38;5;153", text)
+        let code = match ui_settings().theme.as_str() {
+            "abyss" => "1;38;5;122",
+            "phosphor" => "1;38;5;222",
+            "minimal" => "1;38;5;252",
+            _ => "1;38;5;153",
+        };
+        self.paint(code, text)
     }
 
     fn ok(&self, text: &str) -> String {
@@ -168,7 +185,13 @@ impl TerminalCaps {
     }
 
     pub fn cyan(&self, text: &str) -> String {
-        self.paint("1;38;5;81", text)
+        let code = match ui_settings().theme.as_str() {
+            "abyss" => "1;38;5;80",
+            "phosphor" => "1;38;5;180",
+            "minimal" => "1;38;5;145",
+            _ => "1;38;5;81",
+        };
+        self.paint(code, text)
     }
 
     pub fn blue_recovery(&self, text: &str) -> String {
@@ -452,23 +475,46 @@ pub fn render_sys_plan(plan: &opm_core::sys_pm::ExecutionPlan, caps: &TerminalCa
 }
 
 /// Red critical diagnostic screen with background report collection.
-fn redact_report_text(value: &str) -> String {
+pub(crate) fn redact_report_text(value: &str) -> String {
+    const TOKEN_PREFIXES: &[&str] = &["ghp_", "github_pat_", "gho_", "ghs_", "ghu_", "ghr_"];
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "authorization:",
+        "authorization=",
+        "proxy-authorization:",
+        "proxy-authorization=",
+        "bearer ",
+        "cookie:",
+        "cookie=",
+        "set-cookie:",
+        "set-cookie=",
+        "api_key=",
+        "api_key:",
+        "api-key=",
+        "api-key:",
+        "x-api-key:",
+        "x-api-key=",
+        "secret=",
+        "secret:",
+        "access_token=",
+        "access_token:",
+        "refresh_token=",
+        "refresh_token:",
+        "opm_github_token",
+        "github_token",
+    ];
+
     value
         .lines()
         .map(|line| {
             let lower = line.to_ascii_lowercase();
-            let sensitive = [
-                "password=",
-                "token=",
-                "authorization:",
-                "api_key=",
-                "api-key=",
-                "secret=",
-                "access_token=",
-                "refresh_token=",
-            ];
+            let has_sensitive_key = SENSITIVE_KEYS.iter().any(|key| lower.contains(key));
+            let has_token_prefix = TOKEN_PREFIXES.iter().any(|prefix| lower.contains(prefix));
 
-            if sensitive.iter().any(|key| lower.contains(key)) {
+            if has_sensitive_key || has_token_prefix {
                 "[REDACTED SENSITIVE LINE]".to_string()
             } else {
                 line.to_string()
@@ -3481,6 +3527,52 @@ mod tests {
         assert!(out.contains("will not downgrade"));
         for line in out.lines() {
             assert_eq!(visible_len(line), 62, "Misaligned line: {line}");
+        }
+    }
+
+    #[test]
+    fn redact_report_text_masks_github_and_bearer_tokens() {
+        let raw = "\
+normal diagnostic line
+ghp_1234567890abcdefABCDEF1234567890
+GITHUB_PAT_11AABBCC_exampletoken
+gho_oauthTokenValue
+ghs_serverTokenValue
+Authorization: Bearer secret-jwt-token
+bearer another-secret-token
+Cookie: session_id=super-secret-cookie
+Set-Cookie: sid=another-secret-cookie; HttpOnly
+cookie=inline-secret-cookie
+set-cookie=inline-set-cookie
+X-API-Key: top-secret-key
+Proxy-Authorization: Basic dXNlcjpwYXNz
+OPM_GITHUB_TOKEN = \"hidden\"
+Password: my-password
+safe trailing line";
+
+        let redacted = redact_report_text(raw);
+        assert!(redacted.contains("normal diagnostic line"));
+        assert!(redacted.contains("safe trailing line"));
+        for secret in [
+            "ghp_1234567890",
+            "GITHUB_PAT_11",
+            "gho_oauthTokenValue",
+            "ghs_serverTokenValue",
+            "secret-jwt-token",
+            "another-secret-token",
+            "super-secret-cookie",
+            "another-secret-cookie",
+            "inline-secret-cookie",
+            "inline-set-cookie",
+            "top-secret-key",
+            "dXNlcjpwYXNz",
+            "hidden",
+            "my-password",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "Secret leaked in redacted output: {secret}\n{redacted}"
+            );
         }
     }
 }

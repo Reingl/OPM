@@ -1,5 +1,8 @@
 mod audio;
+mod diagnostics_cmd;
+mod ecosystem_cmd;
 mod icons;
+mod ide_tui;
 mod operations;
 mod platform;
 mod startup;
@@ -92,10 +95,23 @@ enum Commands {
         /// Publish to OWNER/REPOSITORY (requires OPM_GITHUB_TOKEN)
         #[arg(long, value_name = "OWNER/REPOSITORY")]
         repository: Option<String>,
+
+        /// Leave the created GitHub release as an unpublished draft
+        #[arg(long)]
+        draft: bool,
+
+        /// Mark the GitHub release as a prerelease
+        #[arg(long)]
+        prerelease: bool,
+
+        /// Update this local opm-index.toml after verified publication (never updated on failure or --check)
+        #[arg(long, value_name = "FILE")]
+        index_file: Option<PathBuf>,
     },
 
-    /// Install a package from a GitHub OWNER/REPOSITORY release
+    /// Install a package from GitHub, the official repository index, or a local archive
     Install {
+        /// GitHub OWNER/REPOSITORY, repository package name, or archive path (with --local)
         repository: String,
         #[arg(long)]
         root: Option<PathBuf>,
@@ -105,6 +121,21 @@ enum Commands {
         /// Analyze repository before attempting installation
         #[arg(long)]
         analyze: bool,
+        /// Install a local .tar.gz package archive
+        #[arg(long)]
+        local: bool,
+        /// Optional external opm.toml manifest for --local installs
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Optional expected SHA-256 checksum for --local installs
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Install a verified prebuilt GitHub release asset for a non-OPM repository
+        #[arg(long)]
+        prebuilt: bool,
+        /// Install from configured opm-index.toml binary repositories
+        #[arg(long)]
+        from_repo: bool,
     },
 
     /// List installed packages
@@ -176,6 +207,99 @@ enum Commands {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+
+    /// Inspect OPM executable, platform, config, database, receipts, audio, and cache health
+    Doctor {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Audit SHA-256 integrity of all installed OPM-managed packages
+    Audit {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Repair stale staging files and (with confirmation) inconsistent receipt metadata
+    Repair {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Apply destructive repairs without prompting
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Inspect OPM cache, staging, and crash-report storage
+    Cache {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Remove stale staging artifacts safely
+    Clean {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Remove stale staging artifacts without prompting
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List or view redacted OPM crash reports and diagnostic logs
+    Logs {
+        /// Maximum number of log entries to list
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Display the most recent crash report (redacted)
+        #[arg(long)]
+        latest: bool,
+    },
+
+    /// Discover, inspect, and refine searches across public GitHub repositories
+    Github {
+        #[command(subcommand)]
+        command: ecosystem_cmd::GithubCommands,
+    },
+
+    /// Manage official and custom OPM binary repositories (opm-index.toml)
+    Repo {
+        #[command(subcommand)]
+        command: ecosystem_cmd::RepoCommands,
+    },
+
+    /// Display Fastfetch-style host and OPM ecosystem system information
+    #[command(alias = "fetch")]
+    Sysinfo {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Inspect preserved self-update recovery backups and manual restore commands
+    Rollback,
+
+    /// Upgrade installed OPM packages from configured binary repositories
+    Upgrade {
+        /// Optional OPM package root directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Only check and report available upgrades without installing
+        #[arg(long)]
+        check: bool,
+        /// Apply upgrades without prompting for confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Launch the integrated OPM IDE or run IDE developer commands
+    Ide {
+        #[command(subcommand)]
+        command: Option<ide_tui::IdeCommands>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -232,6 +356,9 @@ fn run_release(
     changelog_path: PathBuf,
     output_dir: Option<PathBuf>,
     repository: Option<String>,
+    draft: bool,
+    prerelease: bool,
+    index_file: Option<PathBuf>,
 ) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let package_name = "opm";
@@ -331,11 +458,41 @@ fn run_release(
     fs::create_dir_all(stage.join("payload").join("bin"))
         .context("Could not create release staging directory")?;
 
-    let build_result = (|| -> Result<opm_core::package_archive::PackageArchive> {
+    let build_result = (|| -> Result<(
+        opm_core::package_archive::PackageArchive,
+        opm_core::audio_assets::UnifiedArchiveReport,
+    )> {
         fs::copy(&executable, stage.join("payload").join("bin").join("opm"))
             .context("Could not stage the OPM executable")?;
 
-        opm_core::package_archive::build_package_archive(
+        let compatible_req = format!(">={version}, <1.0.0");
+        let runtime_manifest = opm_core::runtime_assets::stage_runtime_assets(
+            &root,
+            &stage.join("payload"),
+            version,
+            &compatible_req,
+            true,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("Could not stage required runtime assets")?;
+
+        println!(
+            "Staged {} runtime asset(s) across categories: {}.",
+            runtime_manifest.assets.len(),
+            runtime_manifest.categories.join(", ")
+        );
+
+        for doc in ["README.md", "LICENSE"] {
+            let src = root.join(doc);
+            if src.is_file() {
+                fs::copy(&src, stage.join("payload").join(doc))
+                    .with_context(|| format!("Could not stage {doc}"))?;
+            } else {
+                println!("Note: {doc} not found in project root; omitted from archive.");
+            }
+        }
+
+        let archive = opm_core::package_archive::build_package_archive(
             &stage.join("payload"),
             &output_dir,
             package_name,
@@ -344,18 +501,32 @@ fn run_release(
             architecture,
         )
         .map_err(anyhow::Error::msg)
-        .context("Could not create OPM release archive")
+        .context("Could not create OPM release archive")?;
+
+        let verified = opm_core::audio_assets::verify_unified_archive(&archive.archive_path, version)
+            .map_err(anyhow::Error::msg)
+            .context("Generated unified release archive failed verification")?;
+
+        Ok((archive, verified))
     })();
 
     let cleanup_result = fs::remove_dir_all(&stage);
-    let archive = build_result?;
+    let (archive, verified) = build_result?;
     cleanup_result.context("Release archive was created, but staging cleanup failed")?;
 
-    println!("Release archive created.");
+    println!("Unified release archive created and verified.");
     println!("Archive: {}", archive.archive_path.display());
     println!("Checksum: {}", archive.checksum_path.display());
     println!("Size: {} bytes", archive.size);
     println!("SHA-256: {}", archive.sha256);
+    println!(
+        "Verified contents: {} ({} bytes), {} audio asset(s), README={}, LICENSE={}",
+        verified.binary_path,
+        verified.binary_size,
+        verified.verified_audio_files,
+        verified.has_readme,
+        verified.has_license
+    );
 
     if let Some(repository) = repository {
         let (owner, repo) = repository
@@ -400,12 +571,97 @@ fn run_release(
             .map_err(anyhow::Error::msg)?;
 
         let release = provider
-            .publish_release(owner, repo, &tag, &title, &body, &token, &assets)
+            .publish_release_with_options(
+                owner,
+                repo,
+                &tag,
+                &title,
+                &body,
+                &token,
+                &assets,
+                opm_core::providers::github::PublishOptions { draft, prerelease },
+                |_, _| {},
+            )
             .map_err(anyhow::Error::msg)?;
 
-        println!("Release published successfully.");
+        println!(
+            "Release {} successfully.",
+            if release.draft {
+                "saved as draft"
+            } else {
+                "published"
+            }
+        );
         println!("Tag: {}", release.tag);
+        println!("Verified assets: {}", release.verified_assets);
         println!("Release: {}", release.url);
+
+        if let Some(index_path) = index_file {
+            if release.draft {
+                println!(
+                    "Note: Release is a draft; repository index {} was NOT updated.",
+                    index_path.display()
+                );
+            } else {
+                let archive_filename = archive
+                    .archive_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let artifact_url = format!(
+                    "https://github.com/{owner}/{repo}/releases/download/{tag}/{archive_filename}"
+                );
+                let mut idx = if index_path.exists() {
+                    let raw = fs::read_to_string(&index_path).with_context(|| {
+                        format!("Cannot read index file {}", index_path.display())
+                    })?;
+                    opm_core::repository::RepositoryIndex::from_toml(&raw)
+                        .map_err(anyhow::Error::msg)?
+                } else {
+                    opm_core::repository::RepositoryIndex {
+                        format_version: opm_core::repository::INDEX_FORMAT_VERSION,
+                        repository: opm_core::repository::IndexMetadata {
+                            name: repo.to_ascii_lowercase(),
+                            description: Some("Official OPM binary repository".into()),
+                            provider: "github".into(),
+                            url: format!("https://github.com/{owner}/{repo}"),
+                            updated_at: String::new(),
+                            ttl_seconds: opm_core::repository::DEFAULT_INDEX_TTL_SECS,
+                            mirrors: Vec::new(),
+                        },
+                        packages: Vec::new(),
+                    }
+                };
+                idx.upsert_artifact(
+                    package_name,
+                    Some("Open Package Manager"),
+                    Some("MIT"),
+                    Some(&format!("{owner}/{repo}")),
+                    version,
+                    opm_core::repository::IndexArtifact {
+                        os: operating_system.into(),
+                        arch: architecture.into(),
+                        filename: archive_filename,
+                        url: artifact_url,
+                        sha256: archive.sha256.clone(),
+                        size: archive.size,
+                        mirrors: Vec::new(),
+                        compatible_opm: None,
+                    },
+                    std::collections::BTreeMap::new(),
+                    vec!["audio".into(), "runtime".into()],
+                )
+                .map_err(anyhow::Error::msg)?;
+                let rendered = idx.to_toml().map_err(anyhow::Error::msg)?;
+                fs::write(&index_path, rendered)
+                    .with_context(|| format!("Cannot write index file {}", index_path.display()))?;
+                println!(
+                    "Updated and verified repository index: {}",
+                    index_path.display()
+                );
+            }
+        }
     } else {
         println!("Upload: not performed (no --repository supplied)");
     }
@@ -799,10 +1055,8 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
     use opm_core::personality::{DownloadResult, Event, download_reaction, line};
     use opm_core::providers::github::download_release_asset_with_stage;
     use opm_core::self_update::{
-        DEFAULT_OPM_OWNER, DEFAULT_OPM_REPOSITORY, RecoveryEvent, StagingDir,
-        ensure_executable_permissions, extract_binary_from_tar_gz,
-        replace_executable_safely_with_cancellation, resolve_expected_sha256,
-        verify_executable_version,
+        DEFAULT_OPM_OWNER, DEFAULT_OPM_REPOSITORY, StagingDir, ensure_executable_permissions,
+        extract_binary_from_tar_gz, resolve_expected_sha256, verify_executable_version,
     };
     use std::time::Instant;
 
@@ -916,7 +1170,7 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
                 extracted.map_err(anyhow::Error::msg)?
             } else {
                 ensure_executable_permissions(&receipt.path).map_err(anyhow::Error::msg)?;
-                receipt.path
+                receipt.path.clone()
             };
 
             let candidate_hash =
@@ -942,22 +1196,36 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
             }
 
             let swap_spinner =
-                terminal::Spinner::start("Replacing executable safely (with backup)");
-            let swap_result = replace_executable_safely_with_cancellation(
+                terminal::Spinner::start("Replacing executable and runtime assets (with backup)");
+            let archive_for_tx = (lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz"))
+                .then_some(receipt.path.as_path());
+            let target_share = opm_core::runtime_assets::default_share_install_dir(
+                &installed,
+                &opm_core::paths::data_dir(),
+            );
+            let swap_result = opm_core::self_update::replace_executable_with_assets_transaction(
                 &installed,
                 &candidate_path,
                 &candidate_hash,
+                archive_for_tx,
+                &target_share,
+                available_version,
                 |path| verify_executable_version(path, available_version).map(|_| ()),
                 terminal::run_recovery_cancellation_gate,
                 |event| match event {
-                    RecoveryEvent::Started => terminal::show_recovery_progress(),
-                    RecoveryEvent::Succeeded => terminal::finish_recovery_success_transition(),
-                    RecoveryEvent::Failed => terminal::close_recovery_progress(),
+                    opm_core::self_update::RecoveryEvent::Started => {
+                        terminal::show_recovery_progress()
+                    }
+                    opm_core::self_update::RecoveryEvent::Succeeded => {
+                        terminal::finish_recovery_success_transition()
+                    }
+                    opm_core::self_update::RecoveryEvent::Failed => {
+                        terminal::close_recovery_progress()
+                    }
                 },
             );
             swap_spinner.finish(swap_result.is_ok());
-
-            let report = swap_result.map_err(|failure| {
+            let (report, installed_asset_count) = swap_result.map_err(|failure| {
                 if failure.rollback_restored {
                     eprintln!("{}", line(Event::SelfUpdateRollback));
                 }
@@ -989,6 +1257,13 @@ fn self_update_github(mode: SelfUpdateMode) -> Result<()> {
                 }
                 anyhow::Error::msg(failure.message)
             })?;
+
+            if let Some(count) = installed_asset_count {
+                println!(
+                    "Installed and verified {count} runtime asset(s) (incl. audio) in {}.",
+                    target_share.display()
+                );
+            }
 
             if !report.backup_cleaned {
                 eprintln!(
@@ -1392,6 +1667,9 @@ fn main() -> Result<()> {
             changelog,
             output_dir,
             repository,
+            draft,
+            prerelease,
+            index_file,
         }) => {
             if !check && !build {
                 bail!("Choose either `opm release --check` or `opm release --build`.");
@@ -1402,8 +1680,13 @@ fn main() -> Result<()> {
             if repository.is_some() && !build {
                 bail!("Publishing requires --build.");
             }
+            if check && index_file.is_some() {
+                bail!("--index-file cannot be updated during --check.");
+            }
 
-            run_release(check, changelog, output_dir, repository)?;
+            run_release(
+                check, changelog, output_dir, repository, draft, prerelease, index_file,
+            )?;
         }
 
         Some(Commands::Install {
@@ -1411,20 +1694,111 @@ fn main() -> Result<()> {
             root,
             upgrade,
             analyze,
+            local,
+            manifest,
+            sha256,
+            prebuilt,
+            from_repo,
         }) => {
             use opm_core::providers::github::GitHubRepositoryInspector;
             use opm_core::repo_analysis::{
                 GitHubRepoSpec, InstallStrategy, RepositoryInspector, analyze_repository,
             };
 
+            let resolved_root = root
+                .clone()
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let options = opm_core::package_manager::InstallOptions { upgrade };
+
+            if local {
+                let mut panel =
+                    terminal::InstallPanel::new(&repository, config.ui.adaptive_progress_color);
+                let result = opm_core::unified_install::install_local_archive(
+                    std::path::Path::new(&repository),
+                    manifest.as_deref(),
+                    sha256.as_deref(),
+                    &resolved_root,
+                    &options,
+                    |event| panel.update(event),
+                );
+                match result {
+                    Ok(()) => {
+                        panel.finish_success();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        panel.finish_failure(&err.message);
+                        return Err(anyhow::Error::msg(err.message));
+                    }
+                }
+            }
+
+            if from_repo || (!repository.contains('/') && !repository.contains("://")) {
+                let mut panel =
+                    terminal::InstallPanel::new(&repository, config.ui.adaptive_progress_color);
+                let data_dir = opm_core::paths::data_dir();
+                let result = opm_core::unified_install::install_from_repository(
+                    &repository,
+                    None,
+                    &resolved_root,
+                    &data_dir,
+                    &config.repositories.sources,
+                    &options,
+                    |event| panel.update(event),
+                );
+                match result {
+                    Ok(resolved) => {
+                        panel.finish_success();
+                        println!(
+                            "Installed {} {} from repository '{}' (priority {}).",
+                            resolved.package.name,
+                            resolved.version.version,
+                            resolved.repo_name,
+                            resolved.repo_priority
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        panel.finish_failure(&err.message);
+                        return Err(anyhow::Error::msg(err.message));
+                    }
+                }
+            }
+
+            if prebuilt {
+                let spec = GitHubRepoSpec::parse(&repository).map_err(|e| {
+                    audio::invalid();
+                    anyhow::Error::msg(e)
+                })?;
+                let mut panel = terminal::InstallPanel::new(
+                    &spec.full_name(),
+                    config.ui.adaptive_progress_color,
+                );
+                let result = opm_core::unified_install::install_github_prebuilt(
+                    &spec.full_name(),
+                    &resolved_root,
+                    &options,
+                    |event| panel.update(event),
+                );
+                match result {
+                    Ok(()) => {
+                        panel.finish_success();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        panel.finish_failure(&err.message);
+                        return Err(anyhow::Error::msg(err.message));
+                    }
+                }
+            }
+
             let spec = GitHubRepoSpec::parse(&repository).map_err(|e| {
                 audio::invalid();
                 anyhow::Error::msg(e)
             })?;
             let normalized_repo = spec.full_name();
-            let root = root
-                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
-                .unwrap_or_else(default_package_root);
+            let root = resolved_root;
 
             if analyze {
                 let caps = terminal::TerminalCaps::detect_stdout();
@@ -1828,11 +2202,94 @@ fn main() -> Result<()> {
         }
 
         Some(Commands::Tui { root }) => {
+            if !config.tui.enabled {
+                bail!(
+                    "OPM TUI is disabled in configuration ([tui] enabled = false). Enable it to launch `opm tui`."
+                );
+            }
             let root = root
                 .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
                 .unwrap_or_else(default_package_root);
             let cfg_path = tui::default_config_path(config_override_path.as_deref());
             tui::run_tui(config, cfg_path, root, cli.no_audio)?;
+        }
+
+        Some(Commands::Doctor { root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            let cfg_path = tui::default_config_path(config_override_path.as_deref());
+            diagnostics_cmd::cmd_doctor(&config, Some(&cfg_path), &root)?;
+        }
+
+        Some(Commands::Audit { root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_audit(&root)?;
+        }
+
+        Some(Commands::Repair { root, yes }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_repair(&root, yes)?;
+        }
+
+        Some(Commands::Cache { root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_cache(&root)?;
+        }
+
+        Some(Commands::Clean { root, yes }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_clean(&root, yes)?;
+        }
+
+        Some(Commands::Logs { limit, latest }) => {
+            diagnostics_cmd::cmd_logs(limit, latest)?;
+        }
+
+        Some(Commands::Github { command }) => {
+            ecosystem_cmd::run_github(command)?;
+        }
+
+        Some(Commands::Repo { command }) => {
+            let cfg_path = tui::default_config_path(config_override_path.as_deref());
+            let mut mutable_config = config;
+            ecosystem_cmd::run_repo(command, &mut mutable_config, &cfg_path)?;
+        }
+
+        Some(Commands::Sysinfo { root }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_sysinfo(&config, &root)?;
+        }
+
+        Some(Commands::Rollback) => {
+            diagnostics_cmd::cmd_rollback()?;
+        }
+
+        Some(Commands::Upgrade { root, check, yes }) => {
+            let root = root
+                .or_else(|| config.install.default_root.as_deref().map(PathBuf::from))
+                .unwrap_or_else(default_package_root);
+            diagnostics_cmd::cmd_upgrade(&config, &root, check, yes)?;
+        }
+
+        Some(Commands::Ide { command }) => {
+            let root = config
+                .install
+                .default_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(default_package_root);
+            ide_tui::dispatch_ide(command, config, root, cli.no_audio)?;
         }
 
         None => {

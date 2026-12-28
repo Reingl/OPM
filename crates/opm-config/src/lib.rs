@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -17,6 +17,10 @@ pub struct OpmConfig {
     pub install: InstallConfig,
     pub audio: AudioConfig,
     pub sys: SysConfig,
+    pub repositories: RepositoriesConfig,
+    pub dev: DevConfig,
+    pub release: ReleaseConfig,
+    pub ide: IdeConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +96,8 @@ pub struct AudioConfig {
     pub stage_sounds: bool,
     pub completion_sound: bool,
     pub error_sounds: bool,
+    /// Optional explicit override path for audio assets.
+    pub directory: Option<String>,
 }
 
 impl Default for AudioConfig {
@@ -105,6 +111,130 @@ impl Default for AudioConfig {
             stage_sounds: true,
             completion_sound: true,
             error_sounds: true,
+            directory: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RepositoriesConfig {
+    pub sources: Vec<RepositorySourceConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RepositorySourceConfig {
+    pub name: String,
+    pub url: String,
+    pub kind: String,
+    pub priority: u32,
+    pub enabled: bool,
+    pub mirrors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DevConfig {
+    pub default_editor: Option<String>,
+    pub default_template: Option<String>,
+    pub build_dir: Option<String>,
+}
+
+/// Configuration for the integrated OPM IDE (`opm ide` and TUI IDE Studio).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdeConfig {
+    pub enabled: bool,
+    pub theme: String,
+    pub tab_width: usize,
+    pub insert_spaces: bool,
+    pub show_line_numbers: bool,
+    pub word_wrap: bool,
+    pub auto_indent: bool,
+    pub bracket_matching: bool,
+    pub auto_save_recovery: bool,
+    pub max_open_tabs: usize,
+    pub show_hidden_files: bool,
+    pub keybindings: BTreeMap<String, String>,
+    pub recent_projects: Vec<String>,
+    pub tasks: Vec<IdeTaskConfig>,
+    pub plugins: Vec<IdePluginConfig>,
+}
+
+impl Default for IdeConfig {
+    fn default() -> Self {
+        let mut keybindings = BTreeMap::new();
+        keybindings.insert("save".into(), "Ctrl+S".into());
+        keybindings.insert("find".into(), "Ctrl+F".into());
+        keybindings.insert("replace".into(), "Ctrl+R".into());
+        keybindings.insert("undo".into(), "Ctrl+Z".into());
+        keybindings.insert("redo".into(), "Ctrl+Y".into());
+        keybindings.insert("command_palette".into(), "Ctrl+P".into());
+        keybindings.insert("build".into(), "F5".into());
+        keybindings.insert("test".into(), "F6".into());
+        keybindings.insert("terminal".into(), "F7".into());
+        keybindings.insert("git".into(), "F8".into());
+        keybindings.insert("quit".into(), "Ctrl+Q".into());
+        Self {
+            enabled: true,
+            theme: "ps-console".into(),
+            tab_width: 4,
+            insert_spaces: true,
+            show_line_numbers: true,
+            word_wrap: false,
+            auto_indent: true,
+            bracket_matching: true,
+            auto_save_recovery: true,
+            max_open_tabs: 16,
+            show_hidden_files: false,
+            keybindings,
+            recent_projects: Vec::new(),
+            tasks: Vec::new(),
+            plugins: Vec::new(),
+        }
+    }
+}
+
+/// Configurable task runnable from the IDE task runner.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IdeTaskConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub category: String,
+}
+
+/// Extensible IDE plugin/extension declaration (executed via argv, never shell-interpolated).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IdePluginConfig {
+    pub name: String,
+    pub executable: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub description: String,
+    pub triggers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ReleaseConfig {
+    pub default_repository: Option<String>,
+    pub default_output_dir: Option<String>,
+    pub include_audio: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for ReleaseConfig {
+    fn default() -> Self {
+        Self {
+            default_repository: None,
+            default_output_dir: None,
+            include_audio: true,
+            require_confirmation: true,
         }
     }
 }
@@ -155,6 +285,12 @@ pub struct CustomBackendConfig {
 pub struct TuiConfig {
     pub enabled: bool,
     pub mouse_support: bool,
+    /// Play the cinematic OPM startup introduction when launching `opm tui`.
+    pub intro_enabled: bool,
+    /// Enable CRT/machinery/logo frame animations during the startup introduction.
+    pub intro_animation: bool,
+    /// Play the synchronized intro audio motif (`intro.mp3`) during the startup introduction.
+    pub intro_sound: bool,
 }
 
 impl Default for OpmConfig {
@@ -173,6 +309,10 @@ impl Default for OpmConfig {
             install: InstallConfig::default(),
             audio: AudioConfig::default(),
             sys: SysConfig::default(),
+            repositories: RepositoriesConfig::default(),
+            dev: DevConfig::default(),
+            release: ReleaseConfig::default(),
+            ide: IdeConfig::default(),
         }
     }
 }
@@ -258,6 +398,9 @@ impl Default for TuiConfig {
         Self {
             enabled: true,
             mouse_support: true,
+            intro_enabled: true,
+            intro_animation: true,
+            intro_sound: true,
         }
     }
 }
@@ -337,7 +480,7 @@ impl OpmConfig {
         self.validate_strict()?;
         let mut warnings = Vec::new();
 
-        let themes = ["console", "minimal", "mono"];
+        let themes = ["console", "abyss", "phosphor", "minimal", "mono"];
         if !themes.contains(&self.ui.theme.as_str()) {
             warnings.push(format!(
                 "Unknown ui.theme '{}'; falling back to 'console'.",
@@ -369,6 +512,43 @@ impl OpmConfig {
                 warnings.push("install.default_root is empty; ignoring.".into());
                 self.install.default_root = None;
             }
+        }
+
+        if let Some(dir) = &self.audio.directory {
+            if dir.trim().is_empty() {
+                warnings.push("audio.directory is empty; ignoring.".into());
+                self.audio.directory = None;
+            }
+        }
+
+        for src in &self.repositories.sources {
+            if src.name.trim().is_empty() || src.url.trim().is_empty() {
+                warnings.push(
+                    "Repository source with empty name or url ignored in diagnostics.".into(),
+                );
+            } else if !src.url.starts_with("https://") {
+                warnings.push(format!(
+                    "Repository source '{}' uses non-HTTPS URL '{}'.",
+                    src.name, src.url
+                ));
+            }
+        }
+
+        let ide_themes = ["ps-console", "abyss", "phosphor", "midnight", "mono"];
+        if !ide_themes.contains(&self.ide.theme.as_str()) {
+            warnings.push(format!(
+                "Unknown ide.theme '{}'; falling back to 'ps-console'.",
+                self.ide.theme
+            ));
+            self.ide.theme = "ps-console".into();
+        }
+        if self.ide.tab_width == 0 || self.ide.tab_width > 16 {
+            warnings.push("ide.tab_width must be between 1 and 16; falling back to 4.".into());
+            self.ide.tab_width = 4;
+        }
+        if self.ide.max_open_tabs == 0 || self.ide.max_open_tabs > 64 {
+            warnings.push("ide.max_open_tabs must be between 1 and 64; falling back to 16.".into());
+            self.ide.max_open_tabs = 16;
         }
 
         Ok(warnings)
@@ -515,6 +695,56 @@ format_version = 99
 master_volume = 250
 "#;
         assert!(OpmConfig::parse(content).is_err());
+    }
+
+    #[test]
+    fn parses_phase2_extension_sections_and_preserves_backward_compatibility() {
+        // Minimal legacy config still loads cleanly with sensible defaults.
+        let legacy = OpmConfig::parse("format_version = 1\n").unwrap();
+        assert!(legacy.audio.directory.is_none());
+        assert!(legacy.repositories.sources.is_empty());
+        assert!(legacy.dev.default_editor.is_none());
+        assert!(legacy.release.include_audio);
+        assert!(legacy.release.require_confirmation);
+
+        let extended = r#"
+format_version = 1
+
+[audio]
+directory = "/data/data/com.termux/files/usr/share/opm/audio"
+
+[[repositories.sources]]
+name = "official"
+url = "https://github.com/Reingl/OPM"
+kind = "github"
+priority = 100
+enabled = true
+mirrors = []
+
+[dev]
+default_editor = "nvim"
+default_template = "rust-cli"
+build_dir = "target"
+
+[release]
+default_repository = "Reingl/OPM"
+default_output_dir = "dist/releases"
+include_audio = true
+require_confirmation = true
+"#;
+        let (cfg, warnings) = OpmConfig::parse_with_warnings(extended).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            cfg.audio.directory.as_deref(),
+            Some("/data/data/com.termux/files/usr/share/opm/audio")
+        );
+        assert_eq!(cfg.repositories.sources.len(), 1);
+        assert_eq!(cfg.repositories.sources[0].name, "official");
+        assert_eq!(cfg.dev.default_editor.as_deref(), Some("nvim"));
+        assert_eq!(
+            cfg.release.default_repository.as_deref(),
+            Some("Reingl/OPM")
+        );
     }
 
     #[test]

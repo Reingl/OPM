@@ -162,8 +162,10 @@ pub fn preload_assets() -> usize {
         "error-2.mp3",
         "error-3-semi-critical_security-flaw.mp3",
         "failed-to-send_can't-be-reached_something-went-wrong.mp3",
+        "intro.mp3",
         "invalid.mp3",
         "missing.mp3",
+        "progress-tick.mp3",
         "recovery-failed.mp3",
         "stage-complete.mp3",
         "TUI/approved.mp3",
@@ -244,30 +246,30 @@ fn volume() -> u8 {
 }
 
 fn audio_directory() -> Option<PathBuf> {
-    if let Ok(directory) = env::var("OPM_AUDIO_DIR") {
-        let path = PathBuf::from(directory);
-        if path.is_dir() {
-            return Some(path);
+    static WARNED_INVALID_OVERRIDE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    let env_dir = env::var("OPM_AUDIO_DIR").ok();
+    let cfg_dir = settings().directory;
+    let exe_path = env::current_exe().ok();
+    let data_dir = opm_core::paths::data_dir();
+    let cwd = env::current_dir().ok();
+
+    let result = opm_core::audio_assets::resolve_audio_directory(
+        env_dir.as_deref(),
+        cfg_dir.as_deref(),
+        exe_path.as_deref(),
+        &data_dir,
+        cwd.as_deref(),
+    );
+
+    if !result.warnings.is_empty() && !WARNED_INVALID_OVERRIDE.swap(true, Ordering::SeqCst) {
+        for warning in &result.warnings {
+            eprintln!("Audio warning: {warning}");
         }
     }
 
-    let current = env::current_dir().ok()?;
-    let executable = env::current_exe().ok();
-
-    let mut candidates = vec![
-        current.join("assets/audio"),
-        current.join("share/opm/audio"),
-    ];
-
-    if let Some(executable) = executable {
-        if let Some(parent) = executable.parent() {
-            candidates.push(parent.join("share/opm/audio"));
-            candidates.push(parent.join("../share/opm/audio"));
-            candidates.push(parent.join("assets/audio"));
-        }
-    }
-
-    candidates.into_iter().find(|path| path.is_dir())
+    result.directory
 }
 
 fn next_socket_path(prefix: &str) -> PathBuf {
@@ -1346,6 +1348,47 @@ fn spawn_mpv_or_fallback(path: &Path, playback_volume: u16) -> Option<Child> {
                 .spawn()
         })
         .ok()
+}
+
+/// Handle for the cinematic startup intro audio (`intro.mp3`).
+/// Reuses the existing `mpv` playback engine and stops immediately when dropped or skipped.
+pub struct IntroAudioGuard {
+    child: Option<Child>,
+}
+
+impl IntroAudioGuard {
+    pub fn start(sound_enabled: bool) -> Self {
+        if !sound_enabled || !enabled() {
+            return Self { child: None };
+        }
+        let vol = volume();
+        if vol == 0 {
+            return Self { child: None };
+        }
+        let Some(path) = audio_directory().map(|dir| dir.join("intro.mp3")) else {
+            return Self { child: None };
+        };
+        if !path.is_file() {
+            return Self { child: None };
+        }
+        let child = spawn_mpv_or_fallback(&path, (vol as u16).min(150));
+        Self { child }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+            reap(child);
+        }
+    }
+}
+
+impl Drop for IntroAudioGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Spawn an important one-shot SFX inside the bounded `ACTIVE_SFX_POOL`.

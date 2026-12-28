@@ -30,6 +30,55 @@ where
     download_file_with_stage(url, destination, expected_sha256, progress, |_| {})
 }
 
+/// Maximum redirect hops followed by OPM's default secure HTTP downloader.
+pub const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+
+/// Validate that a download URL uses HTTPS on port 443 without embedded credentials.
+pub fn validate_https_url(url: &Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err(format!("Refusing non-HTTPS download URL: {url}"));
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Refusing download URL containing embedded credentials.".into());
+    }
+
+    if url.port_or_known_default() != Some(443) {
+        return Err(format!("Refusing download URL with unexpected port: {url}"));
+    }
+
+    if url.host_str().is_none() {
+        return Err(format!("Download URL has no host: {url}"));
+    }
+
+    Ok(())
+}
+
+/// Build an HTTPS-only blocking client with strict redirect limits and hop validation.
+pub fn build_secure_http_client(timeout: Duration) -> Result<Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_DOWNLOAD_REDIRECTS {
+            return attempt.error(format!(
+                "Too many redirects while downloading (limit {MAX_DOWNLOAD_REDIRECTS})."
+            ));
+        }
+
+        // Reject HTTPS -> HTTP downgrades and invalid redirect targets.
+        if let Err(reason) = validate_https_url(attempt.url()) {
+            return attempt.error(reason);
+        }
+
+        attempt.follow()
+    });
+
+    Client::builder()
+        .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 pub fn download_file_with_stage<F, S>(
     url: &str,
     destination: impl AsRef<Path>,
@@ -41,18 +90,21 @@ where
     F: FnMut(u64, Option<u64>),
     S: FnMut(DownloadStage),
 {
-    let client = Client::builder()
-        .user_agent(concat!("opm/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+    if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid SHA-256 checksum".into());
+    }
+
+    let parsed = Url::parse(url).map_err(|e| format!("Invalid download URL: {e}"))?;
+    validate_https_url(&parsed)?;
+
+    let client = build_secure_http_client(Duration::from_secs(300))?;
 
     download_file_with_client(
         &client,
-        url,
+        parsed.as_str(),
         destination,
         expected_sha256,
-        |_| Ok(()),
+        validate_https_url,
         progress,
         stage,
     )
@@ -594,6 +646,69 @@ mod tests {
         assert!(err3.contains("SHA-256 mismatch"));
         assert!(!dest3.exists());
         assert!(!part3.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_downloader_rejects_http_non_443_and_embedded_credentials() {
+        let dir = test_temp_dir("https-hardening");
+        let sha = "a".repeat(64);
+
+        // Plain HTTP rejected
+        let err = download_file_with_stage(
+            "http://example.com/pkg.tar.gz",
+            dir.join("a.tar.gz"),
+            &sha,
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("non-HTTPS"));
+
+        // Non-443 port rejected
+        let err = download_file_with_stage(
+            "https://example.com:8443/pkg.tar.gz",
+            dir.join("b.tar.gz"),
+            &sha,
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("unexpected port"));
+
+        // Embedded credentials rejected
+        let err = download_file_with_stage(
+            "https://user:secret@example.com/pkg.tar.gz",
+            dir.join("c.tar.gz"),
+            &sha,
+            |_, _| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("embedded credentials"));
+
+        // HTTPS downgrade redirect validation rejects HTTP targets
+        let http_target = Url::parse("http://example.com/downgrade.tar.gz").unwrap();
+        assert!(validate_https_url(&http_target).is_err());
+
+        // Secure client rejects redirect to plain HTTP without contacting target
+        let redirect_base = spawn_http_server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let client = build_secure_http_client(Duration::from_secs(5)).unwrap();
+        let dest = dir.join("downgrade.tar.gz");
+        let err = download_file_with_client(
+            &client,
+            &format!("{redirect_base}/start"),
+            &dest,
+            &sha,
+            |_| Ok(()),
+            |_, _| {},
+            |_| {},
+        );
+        assert!(err.is_err());
+        assert!(!dest.exists());
 
         let _ = fs::remove_dir_all(dir);
     }

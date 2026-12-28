@@ -403,17 +403,30 @@ pub fn extract_package_archive(
             let mut entry =
                 entry_result.map_err(|e| format!("Invalid package archive entry: {e}"))?;
 
-            let path = entry
+            let raw_path = entry
                 .path()
                 .map_err(|e| format!("Invalid archive path: {e}"))?
                 .into_owned();
 
-            if path.as_os_str().is_empty()
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
+            // Allow standard `tar -C dir -czf out.tar.gz .` archives with a leading `./`
+            // while still strictly rejecting `..`, absolute paths, prefixes, and interior `.`.
+            let path = raw_path
+                .strip_prefix(".")
+                .unwrap_or(&raw_path)
+                .to_path_buf();
+
+            if path.as_os_str().is_empty() {
+                if entry.header().entry_type() == EntryType::Directory {
+                    continue;
+                }
+                return Err(format!("Unsafe archive path: {}", raw_path.display()));
+            }
+
+            if path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
             {
-                return Err(format!("Unsafe archive path: {}", path.display()));
+                return Err(format!("Unsafe archive path: {}", raw_path.display()));
             }
 
             let relative = path

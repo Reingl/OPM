@@ -124,16 +124,8 @@ pub struct SystemEnvironment {
 impl SystemEnvironment {
     /// Inspect the live host environment without executing any package manager.
     pub fn detect_live() -> Self {
-        let os = crate::host_os().to_string();
-        let arch = crate::host_architecture().to_string();
-        let prefix = env::var("PREFIX").unwrap_or_default();
-        let is_termux =
-            env::var_os("TERMUX_VERSION").is_some() || prefix.contains("/com.termux/files/usr");
-
+        let plat = crate::platform_env::PlatformEnv::detect_live();
         let is_root = detect_is_root();
-        let os_release_id = fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|text| parse_os_release_id(&text));
 
         let mut available_executables = BTreeSet::new();
         for name in [
@@ -159,11 +151,11 @@ impl SystemEnvironment {
         }
 
         Self {
-            os,
-            arch,
-            is_termux,
+            os: plat.os,
+            arch: plat.arch,
+            is_termux: plat.is_termux,
             is_root,
-            os_release_id,
+            os_release_id: plat.os_release_id,
             available_executables,
             privilege_helpers,
         }
@@ -1012,13 +1004,6 @@ pub fn classify_native_error(
         exit_code,
         native_output: trimmed_output,
     }
-}
-
-fn parse_os_release_id(content: &str) -> Option<String> {
-    content.lines().find_map(|line| {
-        line.strip_prefix("ID=")
-            .map(|v| v.trim().trim_matches('"').to_ascii_lowercase())
-    })
 }
 
 fn detect_is_root() -> bool {

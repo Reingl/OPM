@@ -132,7 +132,7 @@ fn rollback_installed_files(paths: &[PathBuf]) -> Vec<String> {
     failures
 }
 
-fn restore_backups(backups: &[(PathBuf, PathBuf)]) -> Vec<String> {
+pub(crate) fn restore_backups(backups: &[(PathBuf, PathBuf)]) -> Vec<String> {
     let mut failures = Vec::new();
     for (backup_path, original_path) in backups.iter().rev() {
         if let Some(parent) = original_path.parent() {
@@ -149,7 +149,7 @@ fn restore_backups(backups: &[(PathBuf, PathBuf)]) -> Vec<String> {
     failures
 }
 
-fn installation_rollback_failure(
+pub(crate) fn installation_rollback_failure(
     operation: &str,
     cause: &str,
     paths: &[PathBuf],
@@ -228,15 +228,15 @@ pub struct UninstallSummary {
     pub cleanup_candidates: Vec<String>,
 }
 
-fn state_dir(root: &Path) -> PathBuf {
+pub(crate) fn state_dir(root: &Path) -> PathBuf {
     root.join(".opm-state")
 }
 
-fn receipts_dir(root: &Path) -> PathBuf {
+pub(crate) fn receipts_dir(root: &Path) -> PathBuf {
     state_dir(root).join("receipts")
 }
 
-fn open_database(root: &Path) -> Result<InstalledDatabase, String> {
+pub(crate) fn open_database(root: &Path) -> Result<InstalledDatabase, String> {
     fs::create_dir_all(root).map_err(|e| format!("Cannot create install root: {e}"))?;
     if fs::symlink_metadata(root)
         .map_err(|e| e.to_string())?
@@ -262,7 +262,7 @@ fn open_database(root: &Path) -> Result<InstalledDatabase, String> {
     Ok(db)
 }
 
-fn load_installed_map(
+pub(crate) fn load_installed_map(
     db: &InstalledDatabase,
 ) -> Result<BTreeMap<String, InstalledPackage>, String> {
     let conn = db.connection();
@@ -322,7 +322,7 @@ fn load_installed_map(
     Ok(map)
 }
 
-fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
     let path = Path::new(value);
     if path.as_os_str().is_empty()
         || path.is_absolute()
@@ -351,7 +351,7 @@ fn release_asset<'a>(
     Ok(asset)
 }
 
-fn current_timestamp_string() -> String {
+pub(crate) fn current_timestamp_string() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -360,12 +360,12 @@ fn current_timestamp_string() -> String {
 }
 
 /// Guard that cleans up temporary install staging directories on error/drop.
-struct WorkDirGuard {
+pub(crate) struct WorkDirGuard {
     path: PathBuf,
 }
 
 impl WorkDirGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path }
     }
 }
@@ -692,16 +692,86 @@ where
         moved.push(destination.clone());
     }
 
+    // Build and write the atomic TOML receipt BEFORE committing the database transaction
+    // so a package never silently appears installed without a valid integrity receipt.
+    let receipt = PackageReceipt {
+        format_version: 1,
+        package: ReceiptPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            installed_at: current_timestamp_string(),
+            install_reason: InstallReason::Explicit,
+        },
+        source: ReceiptSource {
+            provider: "github".into(),
+            repository: repository.to_string(),
+            reference: Some(format!("v{version}")),
+        },
+        release: Some(ReceiptRelease {
+            asset: archive_name.clone(),
+            sha256: expected_sha256.clone(),
+        }),
+        source_build: None,
+        platform: ReceiptPlatform {
+            os: crate::host_os().to_string(),
+            architecture: crate::host_architecture().to_string(),
+        },
+        ownership: ReceiptOwnership {
+            files: planned
+                .iter()
+                .map(|(rel, _, _, hash)| OwnedFile {
+                    path: rel.to_string_lossy().to_string(),
+                    sha256: hash.clone(),
+                    file_type: OwnedFileType::File,
+                })
+                .collect(),
+        },
+        dependencies: ReceiptDependencies {
+            runtime: manifest
+                .dependencies
+                .legacy
+                .keys()
+                .chain(manifest.dependencies.runtime.keys())
+                .cloned()
+                .collect(),
+            build: manifest.dependencies.build.keys().cloned().collect(),
+            optional: manifest.dependencies.optional.keys().cloned().collect(),
+        },
+    };
+
+    let receipt_path = receipts_dir(&root).join(format!("{name}.toml"));
+    let receipt_backup = receipt_path
+        .exists()
+        .then(|| fs::read(&receipt_path).ok())
+        .flatten();
+    let restore_receipt = |had_backup: &Option<Vec<u8>>| {
+        if let Some(previous) = had_backup {
+            let _ = fs::write(&receipt_path, previous);
+        } else {
+            let _ = fs::remove_file(&receipt_path);
+        }
+    };
+
+    if let Err(error) = ReceiptStore::new(receipts_dir(&root)).write(&receipt) {
+        return Err(installation_rollback_failure(
+            "Could not write integrity receipt",
+            &error,
+            &moved,
+            &backups,
+        ));
+    }
+
     progress(InstallProgress::Recording);
     let conn = db.connection();
-    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| {
-        installation_rollback_failure(
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
+        restore_receipt(&receipt_backup);
+        return Err(installation_rollback_failure(
             "Could not begin database transaction",
             &e.to_string(),
             &moved,
             &backups,
-        )
-    })?;
+        ));
+    }
 
     let database_result = (|| -> Result<(), String> {
         if is_upgrade {
@@ -767,6 +837,7 @@ where
 
     if let Err(error) = database_result {
         let _ = conn.execute_batch("ROLLBACK;");
+        restore_receipt(&receipt_backup);
         return Err(installation_rollback_failure(
             "Could not record installation",
             &error,
@@ -777,63 +848,13 @@ where
 
     if let Err(error) = conn.execute_batch("COMMIT;") {
         let _ = conn.execute_batch("ROLLBACK;");
+        restore_receipt(&receipt_backup);
         return Err(installation_rollback_failure(
             "Could not commit installation database transaction",
             &error.to_string(),
             &moved,
             &backups,
         ));
-    }
-
-    // Write atomic TOML receipt with SHA-256 checksums for every installed file.
-    let receipt = PackageReceipt {
-        format_version: 1,
-        package: ReceiptPackage {
-            name: name.to_string(),
-            version: version.to_string(),
-            installed_at: current_timestamp_string(),
-            install_reason: InstallReason::Explicit,
-        },
-        source: ReceiptSource {
-            provider: "github".into(),
-            repository: repository.to_string(),
-            reference: Some(format!("v{version}")),
-        },
-        release: Some(ReceiptRelease {
-            asset: archive_name,
-            sha256: expected_sha256,
-        }),
-        source_build: None,
-        platform: ReceiptPlatform {
-            os: crate::host_os().to_string(),
-            architecture: crate::host_architecture().to_string(),
-        },
-        ownership: ReceiptOwnership {
-            files: planned
-                .iter()
-                .map(|(rel, _, _, hash)| OwnedFile {
-                    path: rel.to_string_lossy().to_string(),
-                    sha256: hash.clone(),
-                    file_type: OwnedFileType::File,
-                })
-                .collect(),
-        },
-        dependencies: ReceiptDependencies {
-            runtime: manifest
-                .dependencies
-                .legacy
-                .keys()
-                .chain(manifest.dependencies.runtime.keys())
-                .cloned()
-                .collect(),
-            build: manifest.dependencies.build.keys().cloned().collect(),
-            optional: manifest.dependencies.optional.keys().cloned().collect(),
-        },
-    };
-    if let Err(error) = ReceiptStore::new(receipts_dir(&root)).write(&receipt) {
-        eprintln!(
-            "Warning: {name} {version} was installed and recorded in the database, but its TOML receipt could not be written: {error}"
-        );
     }
 
     progress(InstallProgress::Completed {
