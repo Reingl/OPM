@@ -1,163 +1,126 @@
 OPM — Open Package Manager
 
-<div align="center"> ██████╗ ██████╗ ███╗   ███╗
-██╔═══██╗██╔══██╗████╗ ████║
-██║   ██║██████╔╝██╔████╔██║
-██║   ██║██╔═══╝ ██║╚██╔╝██║
-╚██████╔╝██║     ██║ ╚═╝ ██║
- ╚═════╝ ╚═╝     ╚═╝     ╚═╝
+A modern, Rust-based package manager for Termux and Linux.
 
-       OPEN PACKAGE MANAGER
+OPM provides a unified way to install, manage, verify, update, and publish software packages.
 
-One package manager. Full control.
+"Installation" (docs/INSTALLATION.md) · "User Guide" (docs/USER_GUIDE.md) · "Developer Guide" (docs/DEVELOPER_GUIDE.md) · "Documentation" (docs/README.md)
 
-A modern Rust-based package manager for Termux and Linux.
-
-"Installation" (docs/INSTALLATION.md) ·
-"Documentation" (docs/README.md) ·
-"GitHub Releases" (https://github.com/Reingl/OPM/releases) ·
-"Report a Bug" (https://github.com/Reingl/OPM/issues)
-
-</div>---
-
-About OPM
-
-OPM is an open-source package manager built to make installing, managing, verifying, and publishing software easier.
-
-Designed with Android's Termux environment and Linux in mind, OPM brings package management, repository support, dependency handling, and a customizable terminal experience together.
-
-What makes OPM different?
-
-- Package management — Install, inspect, verify, upgrade, and remove packages.
-- Repository support — Discover packages through OPM-compatible repositories.
-- Dependency resolution — Automatically resolve declared runtime dependencies.
-- Verified downloads — SHA-256 package integrity verification.
-- Developer publishing — Build and publish packages through OPM.
-- Self-update — Check for and install newer OPM releases.
-- Customizable terminal UI — A configurable experience beyond ordinary command output.
+"GitHub Releases" (https://github.com/Reingl/OPM/releases) · "Report an Issue" (https://github.com/Reingl/OPM/issues)
 
 ---
+
+About
+
+OPM is designed to make package management accessible to both everyday users and software developers.
+
+It combines package installation, dependency resolution, repository management, SHA-256 verification, publishing tools, and a customizable terminal interface.
+
+Features
+
+- Package Management: Install, inspect, verify, upgrade, and remove software.
+- Dependency Resolution: Automatically resolve declared runtime dependencies.
+- Package Repositories: Discover and install packages through OPM-compatible indexes.
+- Integrity Verification: Verify downloaded archives using SHA-256.
+- Package Publishing: Build and publish packages through OPM.
+- Self-Update: Check for and install newer OPM releases.
+- Customizable Interface: Configure the terminal experience to your preference.
 
 Documentation
 
-Everything is organized into dedicated guides. Choose the section that matches what you're trying to do.
+Choose a guide to get started.
 
-Getting started
+Getting Started
 
-Guide| Description
-"Installation Guide" (docs/INSTALLATION.md)| Install OPM on Termux or Linux.
-"Quick Start" (docs/QUICKSTART.md)| Learn the essential commands and get started.
-"User Guide" (docs/USER_GUIDE.md)| Install, manage, verify, upgrade, and remove packages.
+- "Installation" (docs/INSTALLATION.md) — Install OPM on Termux or Linux.
+- "Quick Start" (docs/QUICKSTART.md) — Learn the essential commands.
+- "User Guide" (docs/USER_GUIDE.md) — Manage packages and repositories.
 
-For developers
+Developer Documentation
 
-Guide| Description
-"Developer Guide" (docs/DEVELOPER_GUIDE.md)| Create, build, and publish OPM packages.
-"Package Manifest" (docs/PACKAGE_MANIFEST.md)| Understand "opm.toml" and package metadata.
-"Changelog Format" (docs/CHANGELOG.md)| Document package releases and changes.
-"Repository Guide" (docs/REPOSITORIES.md)| Create and maintain OPM package repositories.
+- "Developer Guide" (docs/DEVELOPER_GUIDE.md) — Build and publish packages.
+- "Package Manifest" (docs/PACKAGE_MANIFEST.md) — Configure package metadata with "opm.toml".
+- "Changelog Format" (docs/CHANGELOG.md) — Document package releases.
+- "Repository Guide" (docs/REPOSITORIES.md) — Create and maintain package repositories.
 
-Advanced documentation
+Advanced Guides
 
-Guide| Description
-"Configuration" (docs/CONFIGURATION.md)| Configure OPM and customize its behavior.
-"Security" (docs/SECURITY.md)| Understand checksum verification and security practices.
-"Self-Update" (docs/SELF_UPDATE.md)| Manage OPM updates.
-"Command Reference" (docs/COMMANDS.md)| Browse available commands and options.
-"Troubleshooting" (docs/TROUBLESHOOTING.md)| Find solutions to common problems.
+- "Configuration" (docs/CONFIGURATION.md) — Customize OPM.
+- "Security" (docs/SECURITY.md) — Understand package verification and security.
+- "Self-Update" (docs/SELF_UPDATE.md) — Update the OPM executable.
+- "Command Reference" (docs/COMMANDS.md) — Explore available commands.
+- "Troubleshooting" (docs/TROUBLESHOOTING.md) — Resolve common problems.
 
-Project information
+Project Resources
 
-Resource| Description
-"Roadmap" (ROADMAP.md)| See planned features and development direction.
-"Changelog" (CHANGELOG.md)| Follow OPM project releases.
-"Contributing" (CONTRIBUTING.md)| Learn how to contribute.
-"License" (LICENSE)| Read the project's license.
+- "Project Changelog" (CHANGELOG.md) — Follow OPM releases.
+- "Roadmap" (ROADMAP.md) — Explore planned features.
+- "Contributing" (CONTRIBUTING.md) — Learn how to contribute.
+- "License" (LICENSE) — Review the project's license.
 
----
+Supported Platforms
 
-Supported environments
+OPM currently targets:
 
-Environment| Architecture
-Android / Termux| "aarch64"
-Linux| "aarch64"
-Linux| "x86_64"
+- Android / Termux: ARM64 ("aarch64")
+- Linux: ARM64 ("aarch64") and x86-64 ("x86_64")
 
-Check the release assets for the appropriate build before installing.
+Check the "latest releases" (https://github.com/Reingl/OPM/releases) for available binaries and platform compatibility.
 
----
+Quick Start
 
-Quick look
+Check your OPM installation:
 
-# Check OPM version
 opm --version
 
-# Find available packages
+Search for a package:
+
 opm repo search PACKAGE
 
-# Install a package
+Install a package:
+
 opm install PACKAGE
 
-# List installed packages
+List installed packages:
+
 opm list
 
-# Inspect a package
-opm info PACKAGE
+Verify an installation:
 
-# Verify installed files
 opm verify PACKAGE
 
-# Update OPM
-opm self-update
+For complete instructions, see the "User Guide" (docs/USER_GUIDE.md).
 
-For complete usage instructions, see the "User Guide" (docs/USER_GUIDE.md).
-
----
-
-For package developers
+For Developers
 
 Want to distribute your own software through OPM?
 
-Start with the "Developer Guide" (docs/DEVELOPER_GUIDE.md).
+The "Developer Guide" (docs/DEVELOPER_GUIDE.md) explains how to:
 
-It covers:
+- Create an OPM package.
+- Write package manifests.
+- Define dependencies.
+- Prepare release archives.
+- Generate SHA-256 checksums.
+- Publish packages.
+- Maintain a package repository.
 
-- Creating package projects.
-- Writing package manifests.
-- Preparing package archives.
-- Managing dependencies.
-- Creating changelogs.
-- Publishing releases.
-- Building and maintaining repository indexes.
+Contributing
 
----
+Contributions, bug reports, and suggestions are welcome.
 
-Project status
+Read the "Contributing Guide" (CONTRIBUTING.md) before submitting changes.
 
-OPM is actively developed. Features and command behavior may evolve between releases.
+Project Status
 
-For the latest stable release, visit:
+OPM is actively developed. Features and commands may change between releases.
 
-"OPM Releases" (https://github.com/Reingl/OPM/releases)
-
-For bugs, suggestions, or feature requests:
-
-"GitHub Issues" (https://github.com/Reingl/OPM/issues)
+For the latest version, visit "GitHub Releases" (https://github.com/Reingl/OPM/releases).
 
 ---
 
-<div align="center">┌──────────────────────────────────────────┐
-│                                          │
-│          OPM // OPEN PACKAGE MANAGER     │
-│                                          │
-│            INSTALL WITH INTENT.          │
-│             VERIFY EVERYTHING.           │
-│              OWN YOUR PACKAGES.           │
-│                                          │
-└──────────────────────────────────────────┘
+OPM — Open Package Manager
 
 Built with Rust. Made for control.
 
-"Explore OPM on GitHub" (https://github.com/Reingl/OPM)
-
-</div>
+"GitHub Repository" (https://github.com/Reingl/OPM)
