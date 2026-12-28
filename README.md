@@ -2,6 +2,8 @@
 
 # OPM
 
+> Welcome. It installs shit, checks the shit it installed, and then gives you an IDE because apparently I don’t know when to stop.
+
 OPM is a Rust tool for distributing and managing software on Android (Termux) and Linux. It installs its own packages with SHA-256 records, drives your system’s package manager, and includes a terminal interface and an IDE.
 
 [Install](docs/INSTALLATION.md) · [Quick start](docs/QUICKSTART.md) · [Documentation](docs/README.md) · [Releases](https://github.com/Reingl/OPM/releases)
@@ -35,6 +37,10 @@ opm tui
 | Interfaces | [TUI guide](docs/TUI_GUIDE.md), [IDE guide](docs/IDE_GUIDE.md) |
 | Reference | [Commands](docs/COMMAND_REFERENCE.md), [Configuration](docs/CONFIGURATION.md), [Troubleshooting](docs/TROUBLESHOOTING.md) |
 | Developers | [Developer guide](docs/DEVELOPER_GUIDE.md), [Publishing](docs/PACKAGE_PUBLISHING.md) |
+
+## Heads up
+
+The docs swear a bit. They also admit what doesn’t work and what hasn’t been fully checked: [What didn’t make the cut](docs/WHAT_DIDNT_MAKE_THE_CUT.md).
 
 ## Project
 
