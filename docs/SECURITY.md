@@ -6,6 +6,8 @@
 - Records file hashes so `verify` and `audit` can detect changes.
 - Rejects unsafe archive paths and symbolic links in package payloads.
 - Requires HTTPS for repository indexes and artifacts.
+- Accepts release files only from GitHub’s own hosts, and never follows a redirect on an authenticated upload.
+- Sends `OPM_GITHUB_TOKEN` only to GitHub’s API and upload service.
 - Redacts known credential patterns in crash reports and IDE output.
 
 ## What it does not do

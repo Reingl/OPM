@@ -1,5 +1,7 @@
 # Developer guide
 
+> Put your files in `payload/`. Not next to it. In it. Ask me how I fucking know. (Kidding. It’s in the code.)
+
 An OPM package is a `.tar.gz` of files, described by a manifest and released with a checksum.
 
 ## Project layout
@@ -52,6 +54,8 @@ On Termux, use a folder under `$HOME` in place of `/tmp`, and `android` in the f
 - Regular files and directories only; symbolic links are rejected.
 - At least one file.
 - Installers accept at most 10,000 entries and 1 GiB expanded.
+
+Two packages cannot install the same path. Do not put `README.md` or `LICENSE` at the top of `payload/`; use `share/NAME/` instead. A root `opm.toml` is not installed from repository installs.
 
 ## Platforms
 

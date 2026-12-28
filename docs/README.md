@@ -1,5 +1,7 @@
 # OPM documentation
 
+> Pick a page. Nobody reads documentation until something’s on fire, and that’s fucking fine.
+
 Written from the 0.2.0 source.
 
 ## Using OPM
@@ -12,6 +14,10 @@ Written from the 0.2.0 source.
 - [IDE guide](IDE_GUIDE.md)
 - [Self-update](SELF_UPDATE.md)
 - [Troubleshooting](TROUBLESHOOTING.md)
+
+## Honesty corner
+
+- [What didn’t make the cut](WHAT_DIDNT_MAKE_THE_CUT.md)
 
 ## Reference
 

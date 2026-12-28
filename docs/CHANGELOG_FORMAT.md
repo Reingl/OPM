@@ -1,5 +1,7 @@
 # Changelog format
 
+> All eight lists, even the empty ones. Yes, it’s annoying as hell.
+
 Publishing requires a TOML changelog, by default `opm-changelog.toml`.
 
 ```toml

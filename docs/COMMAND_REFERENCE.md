@@ -1,6 +1,10 @@
 # Command reference
 
+> Every command, no life story. You’re welcome, damn it.
+
 Global options: `--config FILE`, `--no-audio`, `--reduced-motion`. Use `opm COMMAND --help` for built-in help.
+
+Plain `opm` prints the banner and your detected personality.
 
 ## Packages
 
@@ -58,4 +62,6 @@ Global options: `--config FILE`, `--no-audio`, `--reduced-motion`. Use `opm COMM
 | `publish` | `--check` or `--build`; `--manifest`, `--changelog`, `--output-dir`, `--repository OWNER/REPO` |
 | `release` | `--check` or `--build`; `--changelog`, `--output-dir`, `--repository`, `--draft`, `--prerelease`, `--index-file` |
 
-Shortcuts: `opm -Pc` is `publish --check`, `opm -Pb` is `publish --build`, and `opm -Pbr OWNER/REPO` also publishes.
+Shortcuts: `opm -Pc` is `publish --check`, `opm -Pb` is `publish --build`, and `opm -Pbr OWNER/REPO` also publishes (`-Pbr=OWNER/REPO` works too).
+
+`github refine` needs an earlier `github search`; OPM saves that search in its data directory.

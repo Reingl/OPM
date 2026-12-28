@@ -1,5 +1,9 @@
 # Quick start
 
+> Five steps. If you can’t be bothered reading five steps, honestly, same, but read the damn steps.
+
+Running plain `opm` with no command shows the banner and where to go next.
+
 This assumes OPM is [installed](INSTALLATION.md).
 
 1. Check your setup with `opm doctor`.

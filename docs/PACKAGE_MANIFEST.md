@@ -1,5 +1,7 @@
 # Package manifest (`opm.toml`)
 
+> Uppercase letters in the package name? Rejected. Don’t take that shit personally.
+
 ```toml
 format_version = 1
 
@@ -31,8 +33,8 @@ url = "https://example.invalid"
 | `platform.os` | `linux`, `android`, `windows`, `macos`; empty means any |
 | `platform.architecture` | `x86_64`, `aarch64`; empty means any |
 | `publisher.name` | Required if `[publisher]` is present |
-| `lifecycle.status` | `active` (default), `deprecated`, `eol` |
-| `lifecycle.message` | Explains a deprecated or end-of-life status |
+| `lifecycle.status` | Parsed: `active`, `deprecated`, `eol`. Has no effect yet |
+| `lifecycle.message` | Parsed. Not shown or required yet |
 
 `windows` and `macos` pass validation, but OPM’s own supported targets are Linux and Android.
 
@@ -41,5 +43,7 @@ url = "https://example.invalid"
 Use `[dependencies.runtime]`, `[dependencies.build]` or `[dependencies.optional]`. Names must be OPM package names and values semantic version requirements. Entries directly under `[dependencies]` are treated as runtime dependencies.
 
 Direct GitHub and local installs require runtime dependencies to be installed already. [Repository](REPOSITORIES.md) installs can resolve them.
+
+Optional and build dependencies are recorded but not required for installation.
 
 Check the file with `opm validate opm.toml`.

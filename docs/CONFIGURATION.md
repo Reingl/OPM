@@ -1,5 +1,7 @@
 # Configuration
 
+> Some settings work. Some just sit there looking pretty and doing jack shit. I’ve marked which is which.
+
 The default file is `~/.config/OPM/config.toml` (note the capitals). It is optional. Use `--config FILE` for another one, and `opm config-check` to validate it.
 
 ```toml
@@ -52,6 +54,8 @@ The parser accepts these, but they do not change behavior. Do not rely on them.
 - `interface.default_mode`, `learning_mode` (displayed only).
 - `install.allow_source_build`, `ide.word_wrap`, `ide.keybindings` (displayed only).
 
+- `build_command`, `test_command`, `run_command` and `name` in `.opm-ide.toml`.
+
 `security.hash_algorithm` must be `sha256`.
 
 ## Environment variables
@@ -61,7 +65,9 @@ The parser accepts these, but they do not change behavior. Do not rely on them.
 | `OPM_GITHUB_TOKEN` | GitHub API access and publishing |
 | `OPM_DATA_DIR` | Data directory (otherwise `$XDG_DATA_HOME/opm` or `~/.local/share/opm`) |
 | `OPM_AUDIO_DIR` | Audio asset directory |
+| `OPM_AUDIO` | `0`, `off`, `false` or `no` turns sound off |
 | `OPM_AUDIO_VOLUME` | Volume override |
+| `NO_COLOR` | Turn off color |
 | `OPM_ASCII` | Force ASCII output |
 | `OPM_REDUCED_MOTION` | Reduce animation |
 

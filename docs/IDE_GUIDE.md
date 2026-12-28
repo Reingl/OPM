@@ -1,5 +1,7 @@
 # IDE
 
+> A whole damn IDE inside a package manager. Press `i` to type, or sit there wondering why the fucking thing ignores you.
+
 ```sh
 opm ide                                  # current directory
 opm ide open DIRECTORY --theme abyss --panel git
@@ -36,6 +38,8 @@ The status line and settings list mention Ctrl+P, Ctrl+Q and F-keys. These are n
 
 Build tools exist for Rust, Python, Node.js, C/C++, Go and shell projects. The matching toolchain must be installed.
 
+The terminal panel runs commands with `$SHELL` (or `/bin/sh`) and understands `cd`. It keeps 500 lines of output and 100 history entries. The editor keeps 128 undo steps per file. Project search skips files over 1 MiB and stops at 250 results. The Git panel needs `git` installed.
+
 ## Commands without the interface
 
 ```sh
@@ -55,6 +59,7 @@ Templates: `rust-cli`, `rust-lib`, `opm-package`, `python-cli`, `c-hello`, `shel
 Put `.opm-ide.toml` in the project:
 
 ```toml
+theme = "abyss"
 tab_width = 2
 insert_spaces = true
 ignored_dirs = ["vendor"]
@@ -70,6 +75,8 @@ executable = "wc"
 args = ["-l", "Cargo.toml"]
 enabled = true
 ```
+
+Plugins receive `OPM_IDE_WORKSPACE` and, when a file is open, `OPM_IDE_ACTIVE_FILE`.
 
 > **Warning:** tasks and plugins run programs. Read this file before running them in a project you did not write.
 

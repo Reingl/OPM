@@ -1,5 +1,7 @@
 # Terminal UI
 
+> Menus, themes, sounds and a startup intro. Is it necessary? Hell no. Press Enter to skip it, you impatient bastard.
+
 ```sh
 opm tui
 opm tui --root DIRECTORY
@@ -7,6 +9,8 @@ opm --no-audio --reduced-motion tui
 ```
 
 It needs an interactive terminal and `[tui] enabled = true` (the default).
+
+A startup intro plays first. Press Enter or Esc to skip it.
 
 ## Screens
 

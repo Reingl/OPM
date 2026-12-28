@@ -1,5 +1,7 @@
 # System packages
 
+> This is your distro’s package manager wearing an OPM hat. If `apt` breaks, don’t look at me like that.
+
 `opm sys` passes operations to your host’s package manager. These packages do not appear in `opm list`, and `opm verify` does not cover them.
 
 ```sh

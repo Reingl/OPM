@@ -1,5 +1,7 @@
 # Installation
 
+> Yes, you also need `mpv` for sound. I must’ve fucking forgot to mention it the first time.
+
 OPM targets Android (Termux) and Linux on `aarch64` or `x86_64`. Run `uname -m` to check yours.
 
 Building from source is the way to get the 0.2.0 code described here. It needs Rust 1.85 or newer.
@@ -46,6 +48,10 @@ ls -R opm-unpacked
 ```
 
 Copy `bin/opm` into a directory on your `PATH`, and `share/opm` next to it (`$PREFIX/share/opm` on Termux). Older releases may have a different layout, so check the `ls` output.
+
+## Audio player
+
+OPM plays sound through `mpv`, so copying the audio files is not enough on its own. Install it with `pkg install mpv` on Termux or your distribution’s package manager. Some sounds can fall back to `termux-media-player`. Without a player, commands still work, but expect silence.
 
 ## PATH for installed packages
 
