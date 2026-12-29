@@ -38,12 +38,8 @@ opm tui
 | Reference | [Commands](docs/COMMAND_REFERENCE.md), [Configuration](docs/CONFIGURATION.md), [Troubleshooting](docs/TROUBLESHOOTING.md) |
 | Developers | [Developer guide](docs/DEVELOPER_GUIDE.md), [Publishing](docs/PACKAGE_PUBLISHING.md) |
 
-## Heads up
-
-The docs swear a bit. They also admit what doesn’t work and what hasn’t been fully checked: [What didn’t make the cut](docs/WHAT_DIDNT_MAKE_THE_CUT.md).
-
 ## Project
 
 [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](docs/SECURITY.md) · [MIT License](LICENSE)
 
-The source tree is version 0.2.0. Check the [releases page](https://github.com/Reingl/OPM/releases) for what has been published.
+The source tree is version 0.3.0. Check the [releases page](https://github.com/Reingl/OPM/releases) for what has been published.

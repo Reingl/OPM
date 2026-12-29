@@ -1,17 +1,19 @@
 # Roadmap
 
-> Also known as the “I’ll fix that shit later” list.
+One tool, one ecosystem: discover, install, update and remove almost any software, and publish your own.
 
-The repository does not contain a published roadmap. These are gaps found while documenting 0.2.0. They are candidates, not commitments.
+| Area | Working now | Still to do |
+| --- | --- | --- |
+| Releases | Publishing, checksums, self-update, audio packaging | Several platforms in one release |
+| Dependencies | Resolved from repositories, automatic ones tracked | Upgrade them, safe removal, all-or-nothing installs |
+| GitHub discovery | Search, analysis, classification | Better accuracy |
+| Universal installation | Release archives, bare programs, local archives | Source builds, more archive formats |
+| Native repositories | Indexes, per-architecture packages, mirrors, caching | An official repository with real apps |
+| Developer workspace | Validate, build, publish | A workspace screen in the TUI |
+| System integration | Termux, APT, Pacman, DNF, APK | Friendlier output |
+| TUI | New dashboard, number keys, phone layout | Releases and developer screens |
+| Terminal experience | Themes, animation, audio, progress screens | PS1–PS4 themes |
+| Security | SHA-256, rollback, recovery, diagnostics | Package signatures |
+| Platforms | Android and Linux targets | Testing on every supported architecture |
 
-- Connect `[commands]` and `[shortcuts]`, or remove them.
-- Act on or remove the other unused configuration settings.
-- Wire up the IDE’s advertised Ctrl+P, Ctrl+Q and F-keys.
-- Warn before removing a package that others depend on.
-- Mark dependency installs as automatic so cleanup suggestions work.
-- Show package lifecycle warnings.
-- Make dependency installs one transaction.
-- Publish several platforms to one release.
-- Longer or resumable downloads.
-- Add package signatures.
-- Add real TUI and IDE screenshots.
+Versions: fixes bump the last number (0.3.1). Major changes bump the middle one (0.4.0).
