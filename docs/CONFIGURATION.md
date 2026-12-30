@@ -20,7 +20,7 @@ intro_enabled = false
 mouse_support = true
 
 [ui]
-theme = "console"         # console, abyss, phosphor, minimal, mono
+theme = "console"         # console, ps1-ps4, abyss, phosphor, minimal, mono
 progress_style = "bar"    # bar, blocks, compact
 unicode = "auto"          # auto, always, never
 
@@ -44,7 +44,7 @@ tab_width = 4             # 1 to 16
 
 `personality` changes what OPM reports. It does not currently change command syntax.
 
-## Accepted but not acted on in 0.2.0
+## Accepted but not acted on in 0.3.0
 
 The parser accepts these, but they do not change behavior. Do not rely on them.
 

@@ -14,7 +14,7 @@ Plain `opm` prints the banner and your detected personality.
 | `list` | `--root DIR` |
 | `info NAME` | `--root DIR` |
 | `verify NAME` | `--root DIR` |
-| `remove NAME` | `--root DIR` |
+| `remove NAME` | `--root DIR`, `-y/--yes` |
 | `upgrade` | `--root DIR`, `--check`, `-y/--yes` |
 | `download URL DESTINATION` | `--sha256 HASH` (required) |
 | `analyze REPOSITORY` | |
@@ -59,7 +59,11 @@ Plain `opm` prints the banner and your detected personality.
 | Command | Options |
 | --- | --- |
 | `validate MANIFEST` | |
-| `publish` | `--check` or `--build`; `--manifest`, `--changelog`, `--output-dir`, `--repository OWNER/REPO` |
+| `myrepo init`, `bind`, `add`, `publish`, `status` | [Your own repository](MY_REPOSITORY.md) |
+| `plugin add`, `list`, `remove`; `x NAME` | [Plugins](PLUGINS.md) |
+| `report [PACKAGE]` | [Compatibility reports](REPORTS.md) |
+| `auth login`, `auth encrypt`, `auth status`, `auth logout` | GitHub sign-in for publishing |
+| `publish` | `--check` or `--build`; `--manifest`, `--changelog`, `--output-dir`, `--repository OWNER/REPO`, `--draft`, `--prerelease` |
 | `release` | `--check` or `--build`; `--changelog`, `--output-dir`, `--repository`, `--draft`, `--prerelease`, `--index-file` |
 
 Shortcuts: `opm -Pc` is `publish --check`, `opm -Pb` is `publish --build`, and `opm -Pbr OWNER/REPO` also publishes (`-Pbr=OWNER/REPO` works too).

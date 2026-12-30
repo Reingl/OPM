@@ -12,7 +12,7 @@
 
 ## What it does not do
 
-- No package signature verification was found in 0.2.0, despite the `verify_signatures` setting.
+- No package signature verification was found in 0.3.0, despite the `verify_signatures` setting.
 - A checksum from the same place as the download does not prove who made it.
 - Installed software is not sandboxed. It runs with your permissions.
 - `analyze` results are signals, not a security audit.

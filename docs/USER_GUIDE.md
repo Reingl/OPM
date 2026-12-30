@@ -26,18 +26,37 @@ opm analyze OWNER/REPOSITORY
 
 For a local archive that has no `opm.toml` inside, add `--manifest opm.toml`. Add `--sha256 HASH` to check it against a known checksum.
 
-`--prebuilt` needs exactly one `.tar.gz` or `.tgz` asset naming your OS and architecture, plus a checksum. `--analyze` runs the analysis first and stops if the repository is blocked or has no native OPM release.
+`--prebuilt` takes one `.tar.gz` or `.tgz` asset naming your OS and architecture. If there is none, it takes a single bare program such as `tool-linux-arm64` and installs it as `bin/REPOSITORY`. Either needs a SHA-256 checksum, from a file or from GitHub’s digest. A Linux build is not used on Android. `--analyze` runs the analysis first and stops if the repository is blocked or has no native OPM release.
 
 ![How an install works](../assets/documentation/diagrams/install.svg)
 
 If `opm install OWNER/REPOSITORY` finds no OPM release or a bad manifest, OPM goes on to analyze the repository and tells you what it found. It still reports the install as failed.
+
+## Build from source
+
+```sh
+opm install OWNER/REPOSITORY --build
+```
+
+OPM offers this when there is no release, or none for your device. A source build is not guaranteed to work. You need “Allow source build” turned on, plus `git` and the language tools.
+
+| Status | Meaning |
+| --- | --- |
+| NO COMPATIBLE PREBUILT BINARY | The latest release has nothing for your platform |
+| SOURCE BUILD SUPPORTED | OPM recognised a Rust, Go, Python or Node.js program |
+| SOURCE BUILD UNSUPPORTED | Another kind of project, a library, or several programs |
+| BUILD FAILED | A tool is missing or the build itself failed |
+
+> **Warning:** building runs the project’s own scripts with your permissions. Only build code you trust.
+
+It builds the latest commit of the default branch, not the latest release. Not every project compiles or runs on Android. Python and Node.js tools still need their runtime installed afterwards, and updating your Python version may mean rebuilding.
 
 ## How installing behaves
 
 - OPM never overwrites a file it did not install for that package. If any target file exists, the install stops.
 - `--upgrade` only moves to a newer version. The same or an older version is refused.
 - Upgrading replaces the package’s files, including ones you edited. Files the new version no longer ships are removed. If the upgrade fails, OPM tries to restore the old files.
-- `--prebuilt` names the package after the repository and unpacks the archive as it is. A top folder such as `tool-1.0/` stays, so the program may not land in `bin/`. Repository names containing dots are rejected as package names.
+- `--prebuilt` names the package after the repository and unpacks the archive as it is. A top folder such as `tool-1.0/` stays, so the program may not land in `bin/`. Dots in a repository name become dashes.
 - OPM refuses to use `/` or the Termux prefix as the install root, and a root that is a symbolic link.
 
 To add binary sources, see [Repositories](REPOSITORIES.md).
@@ -68,9 +87,9 @@ opm info PACKAGE     # check “Required by” first
 opm remove PACKAGE
 ```
 
-> **Warning:** removal is immediate and does not stop you removing a package that others depend on. Your edits to its files are deleted too.
+> **Warning:** OPM asks first only when other packages depend on the one you are removing (`-y` skips that). Otherwise removal is immediate. Your edits to its files are deleted too.
 
-Remove dependencies yourself. OPM has code to suggest unused ones, but every install is recorded as explicit, so the suggestion never appears. (I must’ve fucking forgot to set the flag.)
+Packages pulled in as dependencies are marked as automatic, and `opm remove` lists the ones no longer needed. Installs made before this change stay marked as manual.
 
 If removal hits a symbolic link or something that is not a regular file, it stops partway. Run `opm verify PACKAGE` before removing anything you have changed.
 

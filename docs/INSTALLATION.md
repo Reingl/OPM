@@ -4,7 +4,7 @@
 
 OPM targets Android (Termux) and Linux on `aarch64` or `x86_64`. Run `uname -m` to check yours.
 
-Building from source is the way to get the 0.2.0 code described here. It needs Rust 1.85 or newer.
+Building from source is the way to get the 0.3.0 code described here. It needs Rust 1.85 or newer.
 
 ## Termux
 

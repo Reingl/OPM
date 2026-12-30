@@ -6,10 +6,18 @@
 
 ## Publish a package to GitHub
 
-Create a token with read and write access to the repository’s contents. Set it in your shell without saving it to a file:
+Sign in once with the GitHub CLI and encrypt the token with a passphrase:
 
 ```sh
-read -rs OPM_GITHUB_TOKEN && export OPM_GITHUB_TOKEN
+pkg install gh gnupg
+opm auth login
+opm auth encrypt
+gh auth logout
+```
+
+The last line removes `gh`’s own copy, which on Termux may be a plain file. Publishing then asks for your passphrase (`gpg` may remember it for a short while). `OPM_GITHUB_TOKEN`, if set, takes priority. Searching and analysis still use only that variable.
+
+```sh
 opm publish --check
 opm publish --build --repository OWNER/REPOSITORY
 ```

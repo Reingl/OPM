@@ -13,6 +13,21 @@ It needs an interactive terminal. Themes: `ps-console`, `abyss`, `phosphor`, `mi
 
 Keys `1`–`8` select Files, Edit, Term, Build, Git, Find, Syms and Tools. Tab moves to the next panel. `T` changes theme. `q` or Ctrl+C quits, outside insert mode. With unsaved work, OPM asks first and saves a recovery snapshot.
 
+## Nano-style keys and settings
+
+| Key | Action |
+| --- | --- |
+| Ctrl+O | Save |
+| Ctrl+X | Close tab (asks if unsaved) |
+| Ctrl+W | Find |
+| Ctrl+K / Ctrl+U | Cut lines / paste them |
+| Ctrl+G | Key reminder |
+| Ctrl+P or `,` | Settings (`,` outside insert mode) |
+
+Press `9` or tap **Set** for settings. You can also tap panel and file tabs.
+
+Settings are saved in OPM’s data directory, not your `config.toml`. A project’s own theme still wins. See [Plugins](PLUGINS.md).
+
 ## Editor
 
 The editor is modal. Press `i` to type and Esc to return to normal mode.
@@ -22,7 +37,7 @@ The editor is modal. Press `i` to type and Esc to return to normal mode.
 | Normal | `s` save, `u` undo, `y` redo, `/` find, `R` replace, `[` `]` tabs, `t` scratch tab, `v` split, `x` close, `b` build, `c` check |
 | Insert | Ctrl+S save, Ctrl+Z undo, Ctrl+Y redo |
 
-The status line and settings list mention Ctrl+P, Ctrl+Q and F-keys. These are not wired up in 0.2.0, and `[ide.keybindings]` does not remap anything.
+Ctrl+Q quits from any mode. The settings list also mentions F-keys, which are not wired up, and `[ide.keybindings]` does not remap anything.
 
 ## Panels
 
@@ -35,6 +50,8 @@ The status line and settings list mention Ctrl+P, Ctrl+Q and F-keys. These are n
 | Find | `/` search, Enter jump |
 | Syms | `R` reindex, Enter jump |
 | Tools | Left/Right tabs, Enter run a task or plugin, `R` refresh |
+
+While a build action runs, the bottom lines show the time and latest output. Press Esc to stop it; some compiler processes may take a moment to exit. Custom tasks work the same way. Git actions still block until they finish.
 
 Build tools exist for Rust, Python, Node.js, C/C++, Go and shell projects. The matching toolchain must be installed.
 

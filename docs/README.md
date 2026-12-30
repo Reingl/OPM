@@ -2,7 +2,7 @@
 
 > Pick a page. Nobody reads documentation until something’s on fire, and that’s fucking fine.
 
-Written from the 0.2.0 source.
+Written from the 0.3.0 source.
 
 ## Using OPM
 
@@ -12,12 +12,14 @@ Written from the 0.2.0 source.
 - [System packages](SYSTEM_PACKAGES.md)
 - [TUI guide](TUI_GUIDE.md)
 - [IDE guide](IDE_GUIDE.md)
+- [Writing IDE plugins](PLUGINS.md)
 - [Self-update](SELF_UPDATE.md)
 - [Troubleshooting](TROUBLESHOOTING.md)
 
-## Honesty corner
+## Your own tools
 
-- [What didn’t make the cut](WHAT_DIDNT_MAKE_THE_CUT.md)
+- [Your own repository](MY_REPOSITORY.md)
+- [Compatibility reports](REPORTS.md)
 
 ## Reference
 

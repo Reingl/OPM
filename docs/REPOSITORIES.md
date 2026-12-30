@@ -42,7 +42,17 @@ mirrors = []
 
 > **Warning:** a dependency chain is not one transaction. If a later package fails, dependencies already installed stay. Upgrades also do not upgrade an installed dependency; a newer requirement reports a conflict.
 
-## Publish an index
+## Build an index automatically
+
+Put each manifest in `recipes/NAME/opm.toml` and each archive from `opm publish --build` in `dist/`. Then, from the repository folder:
+
+```sh
+python3 tools/make-index.py OWNER/REPOSITORY
+```
+
+It writes `opm-index.toml` with the hashes and sizes filled in. Add `--upload` to create the releases and upload the archives with `gh`. Upload each archive to a release tagged `NAME-vVERSION`, then commit the index.
+
+## Write an index by hand
 
 ```toml
 format_version = 1

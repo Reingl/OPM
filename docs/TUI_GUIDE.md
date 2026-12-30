@@ -23,6 +23,8 @@ A startup intro plays first. Press Enter or Esc to skip it.
 | Diagnostics | Doctor, audit, clean, repair, system information, backups |
 | Settings | Audio, intro, motion, theme and backend preferences |
 | Self-Update | Check and install OPM updates |
+| GitHub Sign-in | Sign in, encrypt, check or delete the token |
+| Build & Publish | Check, package or upload a project |
 | IDE Studio | Opens the [IDE](IDE_GUIDE.md) in the current directory |
 | Help | Keys and color meanings |
 
@@ -31,6 +33,7 @@ A startup intro plays first. Press Enter or Esc to skip it.
 | Key | Action |
 | --- | --- |
 | Up/Down or `j`/`k` | Move or scroll |
+| `1`–`9` | Jump to a dashboard entry |
 | Enter | Open or run |
 | Esc or `b` | Back |
 | `?` | Help |
@@ -52,6 +55,6 @@ Saving settings rewrites your configuration file, so keep a copy if it has comme
 
 ## Appearance and sound
 
-Themes are `console`, `abyss`, `phosphor`, `minimal` and `mono`. Progress styles are `bar`, `blocks` and `compact`. The startup intro, its animation and sound can each be turned off. See [Configuration](CONFIGURATION.md).
+Themes are `console`, `ps1`, `ps2`, `ps3`, `ps4`, `abyss`, `phosphor`, `minimal` and `mono`. Progress styles are `bar`, `blocks` and `compact`. The startup intro, its animation and sound can each be turned off. See [Configuration](CONFIGURATION.md).
 
 Screenshots are not included yet. Only real captures of OPM belong in `assets/documentation/tui/`.
