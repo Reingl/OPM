@@ -1,52 +1,18 @@
 format_version = 1
 package = "opm"
-version = "0.2.0"
-summary = "OPM 0.2.0 milestone: integrated IDE Studio, unified runtime assets, hardened security, transactional self-update rollback, and multi-repository dependency resolution."
+version = "0.8.0"
+summary = "Plugins, your own repository from one command, compatibility reports and a fixed source build offer."
 
 [changes]
 features = [
-    "Add integrated OPM IDE (opm ide and TUI IDE Studio) with syntax-highlighted multi-tab editor, file explorer, terminal sessions, Cargo/multi-language build & diagnostics, credential-safe Git, project search, symbol index, templates, tasks, and plugins.",
-    "Include all required audio and runtime assets in unified OPM release archives with manifest and SHA-256 verification.",
-    "Add opm doctor, opm audit, opm repair, opm cache, opm clean, opm logs, opm sysinfo, opm rollback, and opm upgrade commands.",
-    "Add opm github search/info/refine discovery and opm repo multi-repository index management.",
-    "Add [ide] configuration section and per-workspace .opm-ide.toml settings with backward compatibility."
+    "Added .oplugin files for commands, IDE tools, themes, sounds and editor presets.",
+    "Added opm myrepo to create, bind, fill and publish a repository.",
+    "Added opm report and the ! key in the TUI.",
 ]
-
-fixes = [
-    "Roll back both executable and runtime assets together when self-update verification fails.",
-    "Connect transitive dependency resolution to repository installation and upgrade flows.",
-    "Enforce config.tui.enabled whenever launching the interactive TUI.",
-    "Surface post-publish GitHub release verification errors instead of silently ignoring them.",
-    "Restore installation consistency when package receipt creation fails.",
-    "Rework the M glyph in the OPM startup intro, compact wordmark, and sysinfo banner so it reads clearly as M instead of N.",
-    "Report wrapper debugger scripts (rust-gdb/rust-lldb) accurately as unavailable when gdb/lldb are not installed.",
-    "Improve audio asset discovery and resilience to missing or corrupted assets without interrupting package management."
-]
-
-improvements = [
-    "Introduce unified release archives containing the executable, runtime manifest, checksums, and audio resources.",
-    "Consolidate platform and Termux environment detection.",
-    "Preserve backward compatibility with existing OPM 0.1.x configurations and installations.",
-    "Maintain pure-Rust zero-heavy-dependency TUI and IDE architecture suited for Android/Termux and Linux."
-]
-
+fixes = ["A source build is now offered when a repository has no release at all."]
+improvements = ["Source builds are allowed by default for new setups and still ask first."]
 breaking_changes = []
-
-security = [
-    "Enforce HTTPS-only downloads on port 443 with redirect limits and downgrade rejection.",
-    "Harden GitHub API and search clients with bounded redirects, exact host validation, and final URL verification.",
-    "Validate repository names across cache, inspect, add, remove, sync, verify, and TUI removal operations.",
-    "Enforce decompressed-size and entry-count limits during runtime and unified archive verification.",
-    "Reject embedded URL credentials.",
-    "Redact GitHub tokens, Bearer authorization headers, Cookie, Set-Cookie, Proxy-Authorization, and X-API-Key values in diagnostic reports and IDE output.",
-    "Mask credentials in Git remote URLs and enforce GIT_TERMINAL_PROMPT=0."
-]
-
+security = ["Installing a plugin shows the programs it can run."]
 deprecated = []
-
 removed = []
-
-other = [
-    "Preserve the existing audio playback engine, audio settings, and cinematic startup intro.",
-    "Target Android/Termux and Linux (aarch64 and x86_64)."
-]
+other = []

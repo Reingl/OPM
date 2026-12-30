@@ -1,6 +1,65 @@
 # Changelog
 
-## 0.2.0 (source tree; publication not confirmed)
+## 0.8.0
+
+- `.oplugin` plugins, with examples.
+- `opm myrepo` for your own repository.
+- `opm report` and the `!` key.
+- Source builds are offered when there is no release at all.
+
+## 0.7.1
+
+- Fixed the theme cycling order, and removed two compiler warnings.
+
+## 0.7.0
+
+- TUI themes `ps1`–`ps4`, each with its own colors and motif.
+- Redesigned intro with a system check and progress bar.
+
+## 0.6.0
+
+- Source builds for Rust, Go, Python and Node.js tools.
+- IDE settings tab, tappable tabs, and the theme is restored after restarting.
+- Declining recovery no longer asks again.
+- `make-index.py --upload`, plus index and source install entries in the TUI.
+
+## 0.5.0
+
+- IDE settings screen (Ctrl+P or `,`), saved between sessions.
+- Nano-style keys, and Ctrl+S / Ctrl+Q now work.
+- Built-in `file-stats` plugin and [plugin guide](docs/PLUGINS.md).
+- GitHub Sign-in and Build & Publish in the TUI.
+
+## 0.4.1
+
+- `opm remove` asks before removing a package others depend on. `-y` skips the question.
+- Custom IDE tasks show live output, and Esc stops them.
+
+## 0.4.0
+
+GitHub sign-in with an encrypted token, and IDE builds that show progress.
+
+- `opm auth` signs in with the GitHub CLI and encrypts the token.
+- `opm publish` accepts `--draft` and `--prerelease`.
+- IDE build actions show live output, and Esc stops them.
+
+## 0.3.0
+
+Redesigned terminal interface built for phone screens.
+
+- Number keys 1-9 open dashboard entries.
+- New dashboard with a compact system card.
+- Key hints wrap, and the highlighted row stays on screen.
+
+## 0.2.1
+
+- `--prebuilt` installs bare release programs and accepts repository names with dots.
+- Automatic dependencies are recorded as such.
+- Ctrl+Q quits the IDE, and old TUI errors no longer carry between screens.
+- Fixed a repository classification mistake with nested `.gitignore` files.
+- Added `tools/make-index.py`.
+
+## 0.2.0
 
 OPM 0.2.0 milestone: integrated IDE Studio, unified runtime assets, hardened security, transactional self-update rollback, and multi-repository dependency resolution.
 
