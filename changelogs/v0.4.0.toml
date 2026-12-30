@@ -1,0 +1,17 @@
+format_version = 1
+package = "opm"
+version = "0.4.0"
+summary = "GitHub sign-in with an encrypted token, and IDE builds that show progress."
+
+[changes]
+features = [
+    "Added opm auth to sign in with the GitHub CLI and encrypt the token.",
+    "opm publish accepts --draft and --prerelease.",
+]
+fixes = ["IDE build actions no longer look frozen. They show live output and Esc stops them."]
+improvements = []
+breaking_changes = []
+security = ["The GitHub token can be stored encrypted with a passphrase."]
+deprecated = []
+removed = []
+other = []

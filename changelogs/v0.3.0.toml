@@ -1,0 +1,18 @@
+format_version = 1
+package = "opm"
+version = "0.3.0"
+summary = "Redesigned terminal interface built for phone screens."
+
+[changes]
+features = ["Number keys 1-9 open dashboard entries."]
+fixes = ["The highlighted row now stays on screen in long lists."]
+improvements = [
+    "New dashboard with a compact system card.",
+    "Key hints wrap instead of being cut off.",
+    "The selected entry shows its description on narrow screens.",
+]
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []

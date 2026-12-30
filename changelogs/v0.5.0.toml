@@ -1,0 +1,19 @@
+format_version = 1
+package = "opm"
+version = "0.5.0"
+summary = "IDE settings and nano-style keys, an example plugin, and publishing from the TUI."
+
+[changes]
+features = [
+    "IDE settings screen (Ctrl+P or comma), saved between sessions.",
+    "Nano-style keys: Ctrl+O save, Ctrl+X close, Ctrl+W find, Ctrl+K cut, Ctrl+U paste.",
+    "Built-in file-stats plugin and a plugin guide.",
+    "GitHub Sign-in and Build & Publish entries in the TUI.",
+]
+fixes = ["Ctrl+S and Ctrl+Q now reach the IDE instead of pausing the terminal."]
+improvements = ["Refreshed IDE header and tab bar."]
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []

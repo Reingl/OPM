@@ -1,0 +1,14 @@
+format_version = 1
+package = "opm"
+version = "0.7.0"
+summary = "PS1 to PS4 inspired themes and a new start-up sequence."
+
+[changes]
+features = ["TUI themes ps1, ps2, ps3 and ps4, each with its own colors and motif."]
+fixes = []
+improvements = ["Redesigned intro with a block wordmark, system check and progress bar."]
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []

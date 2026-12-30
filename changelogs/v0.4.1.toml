@@ -1,0 +1,14 @@
+format_version = 1
+package = "opm"
+version = "0.4.1"
+summary = "Safer package removal and stoppable IDE tasks."
+
+[changes]
+features = ["opm remove asks before removing a package others depend on. Use -y to skip."]
+fixes = ["Custom IDE tasks show live output and can be stopped with Esc."]
+improvements = []
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []

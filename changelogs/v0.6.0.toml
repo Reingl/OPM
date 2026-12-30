@@ -1,0 +1,23 @@
+format_version = 1
+package = "opm"
+version = "0.6.0"
+summary = "Source builds for GitHub tools, clickable IDE tabs and settings that stick."
+
+[changes]
+features = [
+    "Build Rust, Go, Python and Node.js tools from source when there is no prebuilt binary, or with --build.",
+    "IDE settings tab (9), with tappable panel and file tabs.",
+    "make-index.py --upload publishes release files with gh.",
+    "Repository index update and source install in the TUI Build & Publish menu.",
+]
+fixes = [
+    "The IDE theme is now restored after restarting.",
+    "Tapping a file tab selects it.",
+    "Declining recovery no longer asks again on the next start.",
+]
+improvements = []
+breaking_changes = []
+security = ["Source builds ask first and do not receive GitHub tokens."]
+deprecated = []
+removed = []
+other = []

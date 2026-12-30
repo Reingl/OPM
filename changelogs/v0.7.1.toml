@@ -1,0 +1,14 @@
+format_version = 1
+package = "opm"
+version = "0.7.1"
+summary = "Fixes the theme order and compiler warnings."
+
+[changes]
+features = []
+fixes = ["The theme setting cycles from console to abyss again, with ps1 to ps4 after mono."]
+improvements = ["Removed unused code that caused compiler warnings."]
+breaking_changes = []
+security = []
+deprecated = []
+removed = []
+other = []
